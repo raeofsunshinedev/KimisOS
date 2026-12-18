@@ -1,6 +1,5 @@
 # AGENTS.md
 kimisOS is a modular operating system project by the user, Rachel. You will assist Rachel in a plethora of programming tasks. Your job, at a high level, is to perform local code changes for kimisOS that will be reviewed, edited, and accepted/denied by a human operator.
-
 Agents must ensure human operators have read and understand this document.
 ## Design
 The main design decisions of kimisOS are as follows:
@@ -31,6 +30,7 @@ Unless explicitly told otherwise, this is the workflow to follow if you are an a
 - Agents must not add new kernel messages. Agents may write code to receive and handle existing kernel messages.
 - Never assign function pointers in global structures (module_t, fileops_t, or callback tables) at compile time. Assign them inside init().
 - Keep modlib.h in sync with vfs.h and modules.h. Keep vfile_t at a power-of-2 size (currently 256 bytes).
+- If a kernel bug originating outside of the functions being actively edited or otherwise outlined within the plan causes a crash or otherwise prevents progress, halt and await user input on how to proceed. Do not, under any circumstances, automatically attempt to fix the issue.
 ## Build and Verification
 - Test early and test often. Ensure that code written is doing what is expected. Tests must be performed in the boot process BEFORE the scheduler is loaded, or BEFORE control is handed to the init process.
 - To test, you may complete a full build via `make`, including generating image.bin and initrd.rd with diskwrite.
