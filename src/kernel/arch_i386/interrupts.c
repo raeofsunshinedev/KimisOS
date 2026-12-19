@@ -195,8 +195,8 @@ void pit_reload(uint8_t mode, uint16_t reload){
     const uint16_t PIT_DATA = 0x40;
     outb(PIT_CMD, 0b00110000 + mode); //channel 0, low/high byte, rate generator mode
     
-    outb(PIT_DATA, reload >> 8);
     outb(PIT_DATA, reload & 0xff);
+    outb(PIT_DATA, reload >> 8);
     return;
 }
 uint32_t pit_init(uint32_t freq){

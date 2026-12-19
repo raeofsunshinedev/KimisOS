@@ -271,7 +271,7 @@ int pm_init(kernel_info_t *kernel_info){
         }
         mlog("KERNEL", " %x|%x|%d\n", MLOG_PRINT, (uint32_t)mmap[i].entry_base, (uint32_t)mmap[i].entry_length, mmap[i].type);
     }
-    for(uint32_t i = 0; i < 512; i++){
+    for(uint32_t i = 0; i < 1024; i++){
         total_memory_unusable++;
         pm_reserve(i * 4096);
     }

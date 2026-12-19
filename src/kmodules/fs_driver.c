@@ -24,7 +24,7 @@ uint32_t open_file_cache_size;
 fat_open_file_t **open_file_cache;
 
 module_t module_data = {
-    init,
+    0,
     0xfae00001,
     MODULE_NAME,
     0,
