@@ -21,9 +21,11 @@ TEST_KMAIN_C = r'''
 #include <stdint.h>
 #include "test_io.h"
 
+extern uint8_t _eh_frame[];
 extern uint8_t _bss[];
 extern uint8_t _end[];
 extern uint8_t _data[];
+extern uint8_t esp0_stack_top[];
 
 /* Non-page-aligned initialized .data so p_filesz is not a multiple of 4096,
    mirroring the real kernel.elf where .eh_frame/.bss follow .data and .debug_*
@@ -68,16 +70,31 @@ void kmain(void *kernel_info) {
         }
     }
 
-    /* 2. Verify every byte of [_bss, _end) is zero */
+    /* 2. Verify every byte of [_bss, _end) is zero, excluding only kmain's live
+       call stack window inside entry.s's .bss stack ([esp - 0x200, stack_top)).
+       In src/kernel/entry.s, esp0_stack_bottom sits immediately at stack_top
+       and is 0x8000 bytes below esp0_stack_top. */
+    uint32_t stack_top = (uint32_t)esp0_stack_top - 0x8000u;
+    uint32_t cur_esp;
+    asm volatile("mov %%esp, %0" : "=r"(cur_esp));
+    uint32_t live_stack_lo = (cur_esp > 0x200u) ? (cur_esp - 0x200u) : 0u;
+    if (live_stack_lo < stack_top - 0x10000u) {
+        live_stack_lo = stack_top - 0x10000u;
+    }
+
     uint32_t bss_size = (uint32_t)(_end - _bss);
-    t_printf("BSS range: %x .. %x (size=%x)\n",
-             (uint32_t)_bss, (uint32_t)_end, bss_size);
+    t_printf("BSS range: %x .. %x (size=%x), live stack skip: %x .. %x\n",
+             (uint32_t)_bss, (uint32_t)_end, bss_size, live_stack_lo, stack_top);
     T_ASSERT(bss_size >= sizeof(bss_large), "bss_size sanity");
 
     uint32_t nonzero_count = 0;
     uint32_t first_off = 0;
     uint8_t first_val = 0;
     for (uint32_t i = 0; i < bss_size; i++) {
+        uint32_t addr = (uint32_t)(_bss + i);
+        if (addr >= live_stack_lo && addr < stack_top) {
+            continue;
+        }
         if (_bss[i] != 0) {
             if (nonzero_count == 0) {
                 first_off = i;
@@ -93,18 +110,21 @@ void kmain(void *kernel_info) {
         t_fail("kernel .bss contains non-zero bytes");
     }
 
-    /* 3. Double-check named uninitialized globals */
+    /* 3. Verify NOBITS gap between .data/.eh_frame and _bss is also zeroed */
+    for (uint8_t *p = _eh_frame; p < _bss; p++) {
+        if (*p != 0) {
+            t_printf("EH_FRAME/NOBITS NONZERO: addr=%x val=%x\n", (uint32_t)p, (uint32_t)*p);
+            t_fail("[p_filesz .. _bss) NOBITS region contains non-zero bytes");
+        }
+    }
+
+    /* 4. Double-check named uninitialized globals */
     T_ASSERT(bss_early[0] == 0 && bss_early[255] == 0, "bss_early non-zero");
     T_ASSERT(bss_large[0] == 0 && bss_large[0x9000] == 0 && bss_large[0x11fff] == 0,
              "bss_large non-zero");
     T_ASSERT(bss_late_word == 0, "bss_late_word non-zero");
 
-    /* 4. Check [p_filesz .. p_memsz) region before _bss if any (.eh_frame) */
-    uint32_t data_end = (uint32_t)(data_tail_pad + 13);
-    uint32_t aligned_data_end = (data_end + 3u) & ~3u;
-    (void)aligned_data_end;
-
-    t_pass("kernel .bss is completely zeroed and .data is intact");
+    t_pass("kernel .bss and NOBITS tail are zeroed and .data is intact");
 }
 '''
 

@@ -75,6 +75,10 @@ void install_irq_handler(void (*handler)(), uint8_t irqno) {
     (void)handler; (void)irqno;
 }
 
+void reset_tss_stack(void *esp0) {
+    (void)esp0;
+}
+
 void mlog(char *mod, char *str, uint32_t type, ...) {
     (void)mod; (void)str; (void)type;
 }
