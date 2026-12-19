@@ -150,7 +150,7 @@ int detect_partitions(vfile_t *file, uint32_t index){
 }
 
 void device_add(vfile_t *file){
-    spinlock_acquire(&partition_lock);
+    uint32_t lock_flags = spinlock_acquire(&partition_lock);
     
     for(uint32_t i = 0; i < MAX_REFERENCES; i++){
         if(disk_references[i].parent){
@@ -163,11 +163,11 @@ void device_add(vfile_t *file){
         }
         break;
     }
-    spinlock_release(&partition_lock);
+    spinlock_release(&partition_lock, lock_flags);
 }
 
 void device_remove(vfile_t *file){
-    spinlock_acquire(&partition_lock);
+    uint32_t lock_flags = spinlock_acquire(&partition_lock);
     for(int i = 0; i < MAX_REFERENCES; i++){
         if(disk_references[i].parent == file){
             int j = 0;
@@ -180,7 +180,7 @@ void device_remove(vfile_t *file){
             break;
         }
     }
-    spinlock_release(&partition_lock);
+    spinlock_release(&partition_lock, lock_flags);
     //search through open references, and if there are any partitions, delete the files and remove the reference.
     return;
 }

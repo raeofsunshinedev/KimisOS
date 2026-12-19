@@ -20,6 +20,10 @@ TEST_C = r'''
 #include <stdint.h>
 #include "test_io.h"
 #include "shared/spinlock.h"
+#include "system/vfs.h"
+
+_Static_assert(sizeof(spinlock_t) == 1, "spinlock_t must remain 1 byte");
+_Static_assert(sizeof(vfile_t) == 128, "vfile_t must remain a power of 2 (128 bytes)");
 
 #define EFLAGS_IF (1u << 9)
 
@@ -65,9 +69,9 @@ void t_irq0_c(void) {
     if (in_main_cs) {
         cs_violation++;
     }
-    spinlock_acquire(&irq_lock);
+    uint32_t fi = spinlock_acquire(&irq_lock);
     irq_hits++;
-    spinlock_release(&irq_lock);
+    spinlock_release(&irq_lock, fi);
     if ((t_read_eflags() & EFLAGS_IF) == 0) {
         irq_if_after_release++;
     }
@@ -106,33 +110,33 @@ void test_main(void) {
     /* Test 1: acquire with IF=1 clears IF; release restores IF=1 */
     asm volatile("sti");
     T_ASSERT((t_read_eflags() & EFLAGS_IF) != 0, "precondition IF=1");
-    spinlock_acquire(&lock_a);
+    uint32_t f1 = spinlock_acquire(&lock_a);
     T_ASSERT((t_read_eflags() & EFLAGS_IF) == 0,
              "spinlock_acquire must disable interrupts (IF=0)");
-    spinlock_release(&lock_a);
+    spinlock_release(&lock_a, f1);
     T_ASSERT((t_read_eflags() & EFLAGS_IF) != 0,
              "spinlock_release must restore IF=1 when caller had IF=1");
 
     /* Test 2: acquire with IF=0 keeps IF=0 through release */
     asm volatile("cli");
     T_ASSERT((t_read_eflags() & EFLAGS_IF) == 0, "precondition IF=0");
-    spinlock_acquire(&lock_a);
+    uint32_t f2 = spinlock_acquire(&lock_a);
     T_ASSERT((t_read_eflags() & EFLAGS_IF) == 0,
              "spinlock_acquire must keep IF=0");
-    spinlock_release(&lock_a);
+    spinlock_release(&lock_a, f2);
     T_ASSERT((t_read_eflags() & EFLAGS_IF) == 0,
              "spinlock_release must NOT enable IF when caller had IF=0");
 
     /* Test 3: nested LIFO locks preserve outer interrupt state */
     asm volatile("sti");
-    spinlock_acquire(&lock_a);
+    uint32_t fa = spinlock_acquire(&lock_a);
     T_ASSERT((t_read_eflags() & EFLAGS_IF) == 0, "outer acquire IF=0");
-    spinlock_acquire(&lock_b);
+    uint32_t fb = spinlock_acquire(&lock_b);
     T_ASSERT((t_read_eflags() & EFLAGS_IF) == 0, "inner acquire IF=0");
-    spinlock_release(&lock_b);
+    spinlock_release(&lock_b, fb);
     T_ASSERT((t_read_eflags() & EFLAGS_IF) == 0,
              "inner release must keep IF=0 while outer lock is held");
-    spinlock_release(&lock_a);
+    spinlock_release(&lock_a, fa);
     T_ASSERT((t_read_eflags() & EFLAGS_IF) != 0,
              "outer release must restore IF=1");
 
@@ -148,12 +152,12 @@ void test_main(void) {
 
     asm volatile("sti");
     for (uint32_t iter = 0; iter < 50; iter++) {
-        spinlock_acquire(&irq_lock);
+        uint32_t fi = spinlock_acquire(&irq_lock);
         in_main_cs = 1;
         /* Hold lock long enough for PIT interrupts to arrive if IF were 1 */
         for (volatile uint32_t s = 0; s < 150000; s++) {}
         in_main_cs = 0;
-        spinlock_release(&irq_lock);
+        spinlock_release(&irq_lock, fi);
         T_ASSERT((t_read_eflags() & EFLAGS_IF) != 0,
                  "IF must remain 1 after releasing irq_lock");
         /* Brief window outside critical section so PIT IRQ0 can fire */

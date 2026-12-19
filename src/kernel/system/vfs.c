@@ -21,9 +21,9 @@ void vfs_init(){
 
 vfile_t *fcreate(char *path, FS_FILE_FLAGS flags){
     // return 0;
-    spinlock_acquire(&vfs_lock);
+    uint32_t lock_flags = spinlock_acquire(&vfs_lock);
     vfile_t *returnable = vfcreate(get_root_dir(), path, flags);
-    spinlock_release(&vfs_lock);
+    spinlock_release(&vfs_lock, lock_flags);
     return returnable;
 }
 
@@ -67,14 +67,14 @@ vfile_t *vfcreate(vfile_t *parent_dir, char *relpath, FS_FILE_FLAGS flags){
 }
 
 int fdelete(vfile_t *parent, char *child){
-    spinlock_acquire(&vfs_lock);
+    uint32_t lock_flags = spinlock_acquire(&vfs_lock);
     if(!parent) parent = get_root_dir();
     if(!parent->fileops || !parent->fileops->delete || !child){
-        spinlock_release(&vfs_lock);
+        spinlock_release(&vfs_lock, lock_flags);
         return 0;
     }
     int return_value = parent->fileops->delete(parent, child);
-    spinlock_release(&vfs_lock);
+    spinlock_release(&vfs_lock, lock_flags);
     return return_value;
 }
 //Is expected to overwrite, not append if it is an actual file

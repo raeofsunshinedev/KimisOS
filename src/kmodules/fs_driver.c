@@ -87,10 +87,10 @@ static void fat_mutex_init(fat_mutex_t *mutex){
 
 static void fat_mutex_lock(fat_mutex_t *mutex){
     for(;;){
-        spinlock_acquire(&mutex->guard);
+        uint32_t lock_flags = spinlock_acquire(&mutex->guard);
         if(!mutex->locked){
             mutex->locked = 1;
-            spinlock_release(&mutex->guard);
+            spinlock_release(&mutex->guard, lock_flags);
             return;
         }
         if(mutex->count < FAT_MUTEX_MAX_WAITERS && !is_interrupt(api)){
@@ -100,12 +100,12 @@ static void fat_mutex_lock(fat_mutex_t *mutex){
             mutex->count++;
             // Block while holding guard so unlock cannot miss this waiter.
             api(MODULE_API_BLOCK_PID, cpid);
-            spinlock_release(&mutex->guard);
+            spinlock_release(&mutex->guard, lock_flags);
             asm volatile("int $32" ::: "memory");
             // Ownership is transferred directly on wake (locked remains 1).
             return;
         }
-        spinlock_release(&mutex->guard);
+        spinlock_release(&mutex->guard, lock_flags);
         if(!is_interrupt(api)){
             asm volatile("int $32" ::: "memory");
         }
@@ -116,7 +116,7 @@ static void fat_mutex_unlock(fat_mutex_t *mutex){
     uint32_t next_pid = 0;
     uint8_t wake_next = 0;
 
-    spinlock_acquire(&mutex->guard);
+    uint32_t lock_flags = spinlock_acquire(&mutex->guard);
     if(mutex->count > 0){
         next_pid = mutex->waiters[mutex->head];
         mutex->head = (mutex->head + 1) % FAT_MUTEX_MAX_WAITERS;
@@ -127,7 +127,7 @@ static void fat_mutex_unlock(fat_mutex_t *mutex){
     else{
         mutex->locked = 0;
     }
-    spinlock_release(&mutex->guard);
+    spinlock_release(&mutex->guard, lock_flags);
 
     if(wake_next){
         api(MODULE_API_UNBLOCK_PID, next_pid);

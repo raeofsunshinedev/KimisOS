@@ -43,15 +43,15 @@ void add_process_queue_nolock(uint32_t pid){
 }
 
 void add_process_queue(uint32_t pid){
-    spinlock_acquire(&proc_lock);
+    uint32_t lock_flags = spinlock_acquire(&proc_lock);
     add_process_queue_nolock(pid);
-    spinlock_release(&proc_lock);
+    spinlock_release(&proc_lock, lock_flags);
     return;
 }
 //Watch out for this function.
 void remove_process_queue(uint32_t pid){
     // asm("cli");
-    spinlock_acquire(&proc_lock);
+    uint32_t lock_flags = spinlock_acquire(&proc_lock);
     uint32_t last_queue_index = queue_length-1;
     uint32_t old_index = -1;
     for(uint32_t i = 0; i <= last_queue_index; i++){
@@ -64,14 +64,14 @@ void remove_process_queue(uint32_t pid){
     // printf("Queue length: %x\n", queue_length);
     if(old_index == last_queue_index || old_index > queue_length || old_index > PROCESS_COUNT){
         // asm("sti");
-        spinlock_release(&proc_lock);
+        spinlock_release(&proc_lock, lock_flags);
         return;
     }
     process_queue[old_index] = process_queue[last_queue_index];
     process_queue[last_queue_index] = 0;
     if(current_queue_index > 0)
         current_queue_index--;
-    spinlock_release(&proc_lock);
+    spinlock_release(&proc_lock, lock_flags);
     // asm("sti");
 }
 
@@ -104,12 +104,12 @@ cpu_registers_t *schedule(cpu_registers_t *regs){
 uint32_t spawn_new_process(cpu_registers_t defaultregs, char **argv, uint32_t argc, void *cr3){
     // asm("cli");
     uint32_t i = current_pid;
-    spinlock_acquire(&proc_lock);
+    uint32_t lock_flags = spinlock_acquire(&proc_lock);
     while(processes[i].flags.present){
         i++;
         if(i >= PROCESS_COUNT) i = 0;
         if(i == current_pid){
-            spinlock_release(&proc_lock);
+            spinlock_release(&proc_lock, lock_flags);
             return -1;
         }
     }
@@ -132,7 +132,7 @@ uint32_t spawn_new_process(cpu_registers_t defaultregs, char **argv, uint32_t ar
     processes[i] = new_proc;
     add_process_queue_nolock(i);
     // asm("sti");
-    spinlock_release(&proc_lock);
+    spinlock_release(&proc_lock, lock_flags);
     // printf("Spawned pid %d at eip %x\n", i, defaultregs.eip);
     return i;
 }
