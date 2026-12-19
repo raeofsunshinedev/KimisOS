@@ -91,6 +91,9 @@ cpu_registers_t *schedule(cpu_registers_t *regs){
         current_pid = process_queue[++current_queue_index % queue_length];
     }
     asm volatile("mov %0, %%cr3" : : "r"(processes[current_pid].page_dir));
+    if(processes[current_pid].esp0 && (uintptr_t)processes[current_pid].esp0 >= 0xc0000000u){
+        reset_tss_stack(processes[current_pid].esp0);
+    }
     cpu_registers_t *newregs = (cpu_registers_t*)processes[current_pid].cpuregs.esp;
     
     

@@ -103,7 +103,10 @@ cpu_registers_t *_irq_handler(cpu_registers_t *regs){
     }
     in_interrupt = 0;
     
-    reset_tss_stack((void*)0xc0000000 - 0x10000);
+    void *esp0 = get_pid_esp0(get_current_pid());
+    if(esp0 && (uintptr_t)esp0 >= 0xc0000000u){
+        reset_tss_stack(esp0);
+    }
     // printf("Returning to process %d at EIP %x, in cr3 %x\n", get_current_pid(), regs->eip, get_pid_pd(get_current_pid()));
     return regs;
 }
@@ -225,9 +228,9 @@ void *get_tss(){
 
 void reset_tss_stack(void *esp0){
     tss_entry_t *tss = get_tss();
-    if(!tss) return;
-    tss->esp0 = (intptr_t)esp0;
-    tss->ss = 0x18;
+    if(!tss || !esp0) return;
+    tss->esp0 = (uint32_t)(uintptr_t)esp0;
+    tss->ss0 = 0x18;
 }
 
 //Allocates space for TSS
@@ -258,8 +261,10 @@ void tss_init(uint32_t entry_no){
     memclr((char*)tss, sizeof(tss_entry_t));
     
     tss->ss0 = 0x18;
-    tss->esp0 = (uint32_t)(kmalloc(16) + PAGE_SIZE_BYTES * 16-4);//stack grows down
-    tss->esp0 = (0xc0000000 - 0x10000);
+    void *kstack = kmalloc(16);
+    if(kstack){
+        tss->esp0 = (uint32_t)((uint8_t *)kstack + PAGE_SIZE_BYTES * 16 - 4);//stack grows down
+    }
     // tss_esp0 = (void*)tss->esp0;
     
     load_tss(entry_no);
