@@ -200,20 +200,45 @@ void *load_elf_dynamic(void *file_data, uint32_t map_flags){
 }
 
 void load_segment_static(vfile_t *file, program_entry_t entry, uint32_t map_flags){
+    (void)map_flags;
     printf("entry type: %x, size in memory: %x, size in file: %x, vaddr: %x, Offset in file:%x\n", entry.type, entry.msize, entry.fsize, entry.vaddr, entry.data_offset);
-    if(entry.type != PROG_ENT_LOAD){
+    if(entry.type != PROG_ENT_LOAD || entry.msize == 0){
         return;
     }
-    uint32_t base_vaddr = entry.vaddr;
-    uint32_t size_pages = (entry.msize + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES;
-    
-    uint32_t flags = PT_PRESENT | PT_USER | ((entry.flags & 2) ? PT_USER_RW : 0);
-    
-    for(uint32_t i = 0; i < size_pages; i++){
-        map((void*)base_vaddr + (i * PAGE_SIZE_BYTES), (void*)pm_alloc(), flags);
-        memclr((void*)base_vaddr + (i * PAGE_SIZE_BYTES), PAGE_SIZE_BYTES);
+    if(entry.fsize > entry.msize || entry.vaddr < 0x00400000u || entry.vaddr >= 0xc0000000u ||
+       entry.msize > 0xc0000000u - entry.vaddr){
+        return;
     }
-    fread(file, (void*)base_vaddr, entry.data_offset, entry.fsize);
+    uint32_t page_off = entry.vaddr & (PAGE_SIZE_BYTES - 1);
+    uint32_t base_vaddr = entry.vaddr & ~(PAGE_SIZE_BYTES - 1);
+    uint32_t total_span = page_off + entry.msize;
+    if(total_span < entry.msize || total_span > 0xffffffffu - (PAGE_SIZE_BYTES - 1)){
+        return;
+    }
+    uint32_t size_pages = (total_span + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES;
+    uint32_t flags = PT_PRESENT | PT_USER | ((entry.flags & PROG_ENT_FLAGS_WRITE) ? PT_USER_RW : 0);
+
+    for(uint32_t i = 0; i < size_pages; i++){
+        uint32_t page_va = base_vaddr + i * PAGE_SIZE_BYTES;
+        uint32_t existing_flags = get_pflags((void *)page_va);
+        if(!(existing_flags & PT_PRESENT)){
+            uint32_t frame = pm_alloc();
+            if(!frame){
+                return;
+            }
+            map((void *)page_va, (void *)frame, flags);
+            memclr((char *)page_va, PAGE_SIZE_BYTES);
+        }
+        else if((existing_flags & flags) != flags){
+            map((void *)page_va, (void *)get_paddr((void *)page_va), existing_flags | flags);
+        }
+    }
+    if(entry.fsize > 0){
+        fread(file, (void *)entry.vaddr, entry.data_offset, entry.fsize);
+    }
+    if(entry.msize > entry.fsize){
+        memclr((char *)(entry.vaddr + entry.fsize), entry.msize - entry.fsize);
+    }
 }
 
 //returns the entry point address to the loaded ELF file

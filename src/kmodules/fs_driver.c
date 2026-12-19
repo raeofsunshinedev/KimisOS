@@ -73,6 +73,67 @@ inline uint32_t translate_vfile_flags_to_fat32(uint32_t vfile_flags){
     return vfile_flags & 0x3f;
 }
 
+/*
+ * Sleeping mutex for FAT mount operations that may block on disk I/O.
+ * Uses an IRQ-safe spinlock only to protect lock state and the waiter ring.
+ */
+static void fat_mutex_init(fat_mutex_t *mutex){
+    spinlock_init(&mutex->guard);
+    mutex->locked = 0;
+    mutex->head = 0;
+    mutex->tail = 0;
+    mutex->count = 0;
+}
+
+static void fat_mutex_lock(fat_mutex_t *mutex){
+    for(;;){
+        spinlock_acquire(&mutex->guard);
+        if(!mutex->locked){
+            mutex->locked = 1;
+            spinlock_release(&mutex->guard);
+            return;
+        }
+        if(mutex->count < FAT_MUTEX_MAX_WAITERS && !is_interrupt(api)){
+            uint32_t cpid = api(MODULE_API_GET_CPID);
+            mutex->waiters[mutex->tail] = cpid;
+            mutex->tail = (mutex->tail + 1) % FAT_MUTEX_MAX_WAITERS;
+            mutex->count++;
+            // Block while holding guard so unlock cannot miss this waiter.
+            api(MODULE_API_BLOCK_PID, cpid);
+            spinlock_release(&mutex->guard);
+            asm volatile("int $32" ::: "memory");
+            // Ownership is transferred directly on wake (locked remains 1).
+            return;
+        }
+        spinlock_release(&mutex->guard);
+        if(!is_interrupt(api)){
+            asm volatile("int $32" ::: "memory");
+        }
+    }
+}
+
+static void fat_mutex_unlock(fat_mutex_t *mutex){
+    uint32_t next_pid = 0;
+    uint8_t wake_next = 0;
+
+    spinlock_acquire(&mutex->guard);
+    if(mutex->count > 0){
+        next_pid = mutex->waiters[mutex->head];
+        mutex->head = (mutex->head + 1) % FAT_MUTEX_MAX_WAITERS;
+        mutex->count--;
+        wake_next = 1;
+        // Keep mutex->locked == 1 to hand ownership directly to next_pid.
+    }
+    else{
+        mutex->locked = 0;
+    }
+    spinlock_release(&mutex->guard);
+
+    if(wake_next){
+        api(MODULE_API_UNBLOCK_PID, next_pid);
+    }
+}
+
 void recache_fat32_table(uint32_t index, uint32_t size, uint32_t mount_index){
     uint8_t new_allocation  = 0;
     if(!fat32_mounts[mount_index].fat_cache){
@@ -723,16 +784,16 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
         last_cluster = current_cluster;
         current_cluster = fat32_get_next_cluster(current_cluster, open_file->mount_index);
         if(current_cluster >= FAT32_EOC_MIN){
-            spinlock_acquire(&(mount->spinlock));
+            fat_mutex_lock(&(mount->mutex));
             uint32_t new_cluster = fat32_get_free_cluster(open_file->mount_index);
             if(!new_cluster){
                 api(MODULE_API_PRINT, MODULE_NAME, "Failed to allocate new cluster!\n");
-                spinlock_release(&(mount->spinlock));
+                fat_mutex_unlock(&(mount->mutex));
                 return 0;
             }
             fat32_set_next_cluster(last_cluster, new_cluster, open_file->mount_index);
             fat32_set_next_cluster(new_cluster, FAT32_EOC, open_file->mount_index);
-            spinlock_release(&(mount->spinlock));
+            fat_mutex_unlock(&(mount->mutex));
             //write zeros to the newly allocated cluster;
             uint32_t *cleared = malloc(api, 1);
             if(!cleared){
@@ -783,17 +844,17 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
         last_cluster = current_cluster;
         current_cluster = fat32_get_next_cluster(current_cluster, open_file->mount_index);
         if(current_cluster >= FAT32_EOC_MIN && remaining_count > 0){
-            spinlock_acquire(&(mount->spinlock));
+            fat_mutex_lock(&(mount->mutex));
             uint32_t new_cluster = fat32_get_free_cluster(open_file->mount_index);
             
             if(!new_cluster){
-                spinlock_release(&(mount->spinlock));
+                fat_mutex_unlock(&(mount->mutex));
                 api(MODULE_API_PRINT, MODULE_NAME, "Failed to allocate new cluster!\n");
                 return i * cluster_size_bytes;
             }
             fat32_set_next_cluster(last_cluster, new_cluster, open_file->mount_index);
             fat32_set_next_cluster(new_cluster, FAT32_EOC, open_file->mount_index);
-            spinlock_release(&(mount->spinlock));
+            fat_mutex_unlock(&(mount->mutex));
             current_cluster = new_cluster;
         }
         i++;
@@ -951,7 +1012,7 @@ uint32_t fat32_mount(vfile_t *dev_file, char *destination, uint32_t offset){
     mountfile->block_size_bytes = bpb->bytes_per_sector * bpb->sectors_per_cluster;
     mountfile->private = root_dir;
     
-    spinlock_init(&(mount->spinlock));
+    fat_mutex_init(&(mount->mutex));
     
     free(api, fsinfo);
     

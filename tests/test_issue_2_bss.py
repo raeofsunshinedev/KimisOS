@@ -1,209 +1,333 @@
 #!/usr/bin/env python3
-"""Deterministic test for Issue #2: Kernel .bss is never zeroed and overlaps ELF debug sections."""
+"""Strict zero-exclusion test for Issue #2: Kernel .bss and NOBITS tail zero-init.
 
+Boots the REAL src/bootloader/main.s and REAL kernel.elf in QEMU with its
+built-in GDB stub (-S -gdb unix:...) and checks EVERY SINGLE BYTE with zero
+skipped stack bytes:
+  1. At _start (before entry.s runs any instruction):
+     - Every byte in [_eh_frame, _end) is 0x00 (proves bootloader main.s alone).
+     - Every byte in [_data, _eh_frame) matches kernel.elf on disk (.data intact).
+  2. Pre-dirty every byte of [_bss, _end) with 0xA5 at _start, continue to
+     entry.s's .bss_done (mov esp, stack_top, before push/call), and verify:
+     - Every byte in [_bss, _end) is 0x00 (proves entry.s alone).
+"""
+
+import os
 import re
 import shutil
+import socket
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (
-    EXIT_PASS,
-    REPO_ROOT,
-    compile_nasm,
-    get_toolchain,
-    make_temp_dir,
-    run_cmd,
-    run_qemu,
-)
+from common import REPO_ROOT, get_toolchain, make_temp_dir
 
-TEST_KMAIN_C = r'''
-#include <stdint.h>
-#include "test_io.h"
 
-extern uint8_t _eh_frame[];
-extern uint8_t _bss[];
-extern uint8_t _end[];
-extern uint8_t _data[];
-extern uint8_t esp0_stack_top[];
+class GdbRspClient:
+    def __init__(self, sock_path, timeout=10.0):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        deadline = time.time() + timeout
+        while True:
+            try:
+                self.sock.connect(str(sock_path))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if time.time() >= deadline:
+                    raise
+                time.sleep(0.02)
+        self.buf = bytearray()
 
-/* Non-page-aligned initialized .data so p_filesz is not a multiple of 4096,
-   mirroring the real kernel.elf where .eh_frame/.bss follow .data and .debug_*
-   immediately follows p_filesz in the ELF file. */
-volatile uint32_t data_sentinels[6] = {
-    0xDEADBEEFu, 0xCAFEBABEu, 0x12345678u,
-    0xA55A5AA5u, 0x0F1E2D3Cu, 0x87654321u,
-};
-volatile uint8_t data_tail_pad[13] = {
-    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-    0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
-};
+    def close(self):
+        self.sock.close()
 
-/* Large multi-page .bss buffers matching real KimisOS kernel globals */
-volatile uint8_t bss_early[256];
-volatile uint8_t bss_large[0x12000];
-volatile uint32_t bss_late_word;
+    def _send_packet(self, payload: bytes):
+        chk = sum(payload) & 0xff
+        pkt = b"$" + payload + b"#" + f"{chk:02x}".encode("ascii")
+        self.sock.sendall(pkt)
+        while True:
+            b = self._recv_byte()
+            if b == b"+":
+                return
+            if b == b"-":
+                self.sock.sendall(pkt)
 
-void kmain(void *kernel_info) {
-    (void)kernel_info;
-    t_serial_init();
-    t_puts("TEST #2: verifying kernel .bss zero-init and .data integrity\n");
+    def _recv_byte(self) -> bytes:
+        if not self.buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("GDB stub closed connection")
+            self.buf.extend(chunk)
+        b = bytes(self.buf[:1])
+        del self.buf[:1]
+        return b
 
-    /* 1. Verify .data sentinels were NOT clobbered */
-    const uint32_t expected[6] = {
-        0xDEADBEEFu, 0xCAFEBABEu, 0x12345678u,
-        0xA55A5AA5u, 0x0F1E2D3Cu, 0x87654321u,
-    };
-    for (uint32_t i = 0; i < 6; i++) {
-        if (data_sentinels[i] != expected[i]) {
-            t_printf("DATA CORRUPT idx=%u got=%x expected=%x\n",
-                     i, data_sentinels[i], expected[i]);
-            t_fail(".data sentinel corrupted");
-        }
-    }
-    for (uint32_t i = 0; i < 13; i++) {
-        uint8_t exp = (uint8_t)((i + 1) * 0x11);
-        if (data_tail_pad[i] != exp) {
-            t_printf("DATA TAIL CORRUPT idx=%u got=%x expected=%x\n",
-                     i, (uint32_t)data_tail_pad[i], (uint32_t)exp);
-            t_fail(".data tail byte corrupted");
-        }
-    }
+    def _recv_packet(self) -> bytes:
+        while self._recv_byte() != b"$":
+            pass
+        data = bytearray()
+        while True:
+            c = self._recv_byte()
+            if c == b"#":
+                break
+            data.extend(c)
+        self._recv_byte()
+        self._recv_byte()
+        self.sock.sendall(b"+")
+        return bytes(data)
 
-    /* 2. Verify every byte of [_bss, _end) is zero, excluding only kmain's live
-       call stack window inside entry.s's .bss stack ([esp - 0x200, stack_top)).
-       In src/kernel/entry.s, esp0_stack_bottom sits immediately at stack_top
-       and is 0x8000 bytes below esp0_stack_top. */
-    uint32_t stack_top = (uint32_t)esp0_stack_top - 0x8000u;
-    uint32_t cur_esp;
-    asm volatile("mov %%esp, %0" : "=r"(cur_esp));
-    uint32_t live_stack_lo = (cur_esp > 0x200u) ? (cur_esp - 0x200u) : 0u;
-    if (live_stack_lo < stack_top - 0x10000u) {
-        live_stack_lo = stack_top - 0x10000u;
-    }
+    def cmd(self, payload: str) -> bytes:
+        self._send_packet(payload.encode("ascii"))
+        return self._recv_packet()
 
-    uint32_t bss_size = (uint32_t)(_end - _bss);
-    t_printf("BSS range: %x .. %x (size=%x), live stack skip: %x .. %x\n",
-             (uint32_t)_bss, (uint32_t)_end, bss_size, live_stack_lo, stack_top);
-    T_ASSERT(bss_size >= sizeof(bss_large), "bss_size sanity");
+    def set_hw_bp(self, addr: int):
+        resp = self.cmd(f"Z1,{addr:x},1")
+        if resp != b"OK":
+            raise RuntimeError(f"Failed to set hw breakpoint at {hex(addr)}: {resp!r}")
 
-    uint32_t nonzero_count = 0;
-    uint32_t first_off = 0;
-    uint8_t first_val = 0;
-    for (uint32_t i = 0; i < bss_size; i++) {
-        uint32_t addr = (uint32_t)(_bss + i);
-        if (addr >= live_stack_lo && addr < stack_top) {
-            continue;
-        }
-        if (_bss[i] != 0) {
-            if (nonzero_count == 0) {
-                first_off = i;
-                first_val = _bss[i];
-            }
-            nonzero_count++;
-        }
-    }
-    if (nonzero_count > 0) {
-        t_printf("BSS NONZERO: count=%u first_off=%x addr=%x val=%x\n",
-                 nonzero_count, first_off, (uint32_t)(_bss + first_off),
-                 (uint32_t)first_val);
-        t_fail("kernel .bss contains non-zero bytes");
-    }
+    def remove_hw_bp(self, addr: int):
+        resp = self.cmd(f"z1,{addr:x},1")
+        if resp != b"OK":
+            raise RuntimeError(f"Failed to remove hw breakpoint at {hex(addr)}: {resp!r}")
 
-    /* 3. Verify NOBITS gap between .data/.eh_frame and _bss is also zeroed */
-    for (uint8_t *p = _eh_frame; p < _bss; p++) {
-        if (*p != 0) {
-            t_printf("EH_FRAME/NOBITS NONZERO: addr=%x val=%x\n", (uint32_t)p, (uint32_t)*p);
-            t_fail("[p_filesz .. _bss) NOBITS region contains non-zero bytes");
-        }
-    }
+    def cont(self) -> bytes:
+        return self.cmd("c")
 
-    /* 4. Double-check named uninitialized globals */
-    T_ASSERT(bss_early[0] == 0 && bss_early[255] == 0, "bss_early non-zero");
-    T_ASSERT(bss_large[0] == 0 && bss_large[0x9000] == 0 && bss_large[0x11fff] == 0,
-             "bss_large non-zero");
-    T_ASSERT(bss_late_word == 0, "bss_late_word non-zero");
+    def read_mem(self, addr: int, length: int, chunk=512) -> bytes:
+        out = bytearray()
+        pos = 0
+        while pos < length:
+            n = min(chunk, length - pos)
+            resp = self.cmd(f"m{addr + pos:x},{n:x}")
+            if resp.startswith(b"E"):
+                raise RuntimeError(f"Memory read failed at {hex(addr + pos)} len={n}: {resp!r}")
+            out.extend(bytes.fromhex(resp.decode("ascii")))
+            pos += n
+        return bytes(out)
 
-    t_pass("kernel .bss and NOBITS tail are zeroed and .data is intact");
-}
-'''
+    def write_mem(self, addr: int, data: bytes, chunk=512):
+        pos = 0
+        while pos < len(data):
+            part = data[pos : pos + chunk]
+            resp = self.cmd(f"M{addr + pos:x},{len(part):x}:{part.hex()}")
+            if resp != b"OK":
+                raise RuntimeError(f"Memory write failed at {hex(addr + pos)} len={len(part)}: {resp!r}")
+            pos += len(part)
+
+
+def run_sh(cmd, cwd, env=None):
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Command failed ({proc.returncode}): {cmd}\n{proc.stdout}")
+    return proc.stdout
+
+
+def parse_symbols(tc, kernel_elf):
+    out = run_sh([tc["readelf"], "-s", "-W", str(kernel_elf)], kernel_elf.parent)
+    syms = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 8:
+            name = parts[7]
+            if name in ("_start", "_data", "_eh_frame", "_bss", "_end"):
+                syms[name] = int(parts[1], 16)
+    for req in ("_start", "_data", "_eh_frame", "_bss", "_end"):
+        if req not in syms:
+            raise RuntimeError(f"Symbol {req} not found in kernel.elf")
+    return syms
+
+
+def find_bss_done_addr(tc, kernel_elf, start_addr):
+    # Locate `mov esp, stack_top` inside _start (opcode 0xbc) after zeroing and before push/call.
+    out = run_sh(
+        [
+            tc["objdump"], "-d",
+            f"--start-address={hex(start_addr)}",
+            f"--stop-address={hex(start_addr + 0x40)}",
+            str(kernel_elf),
+        ],
+        kernel_elf.parent,
+    )
+    for line in out.splitlines():
+        m = re.match(r"\s*([0-9a-fA-F]+):\s+bc\s+.*mov\s+\$0x[0-9a-fA-F]+,%esp", line)
+        if m:
+            return int(m.group(1), 16)
+    raise RuntimeError(f"Could not find 'mov $stack_top, %esp' in _start:\n{out}")
+
+
+def read_elf_section_bytes(tc, kernel_elf, name):
+    out = run_sh([tc["readelf"], "-S", "-W", str(kernel_elf)], kernel_elf.parent)
+    for line in out.splitlines():
+        m = re.search(rf"(?:^|\s){re.escape(name)}\s+PROGBITS\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)", line)
+        if m:
+            vaddr, off, size = (int(x, 16) for x in m.groups())
+            raw = kernel_elf.read_bytes()
+            return vaddr, raw[off : off + size]
+    raise RuntimeError(f"PROGBITS section {name} not found in kernel.elf")
+
+
+def find_first_nonzero(buf: bytes):
+    for i, b in enumerate(buf):
+        if b != 0:
+            return i, b, sum(1 for x in buf if x != 0)
+    return None
 
 
 def main():
     tc = get_toolchain()
     tmp = make_temp_dir("kimisos-i2-")
+    qemu = None
+    rsp = None
     try:
-        # Build real bootloader from src/bootloader/main.s
-        bootloader_bin = tmp / "bootloader.bin"
-        compile_nasm(tc, REPO_ROOT / "src/bootloader/main.s", bootloader_bin, fmt="bin")
+        shim = tmp / "shim"
+        shim.mkdir()
+        for alias, target in [
+            ("gcc", tc["cc"]),
+            ("ld", tc["ld"]),
+            ("readelf", tc["readelf"]),
+            ("objdump", tc["objdump"]),
+        ]:
+            (shim / alias).symlink_to(target)
+        env = dict(os.environ, PATH=f"{shim}:{os.environ['PATH']}")
 
-        # Build host diskwrite tool
-        diskwrite = tmp / "diskwrite"
-        run_cmd([tc["host_cc"], REPO_ROOT / "tools/diskwrite.c", "-o", diskwrite])
+        build_dir = tmp / "src"
+        shutil.copytree(
+            REPO_ROOT,
+            build_dir,
+            ignore=shutil.ignore_patterns(
+                ".git", "bin", "mount", "*.elf", "*.bin", "*.rd", "diskwrite", "intlog.*"
+            ),
+        )
+        for sub in ["bin/boot", "bin/kernel", "bin/modules", "bin/shell"]:
+            (build_dir / sub).mkdir(parents=True, exist_ok=True)
 
-        # Build test kernel using real src/kernel/entry.s and real linker.ld
-        entry_o = tmp / "entry.o"
-        compile_nasm(tc, REPO_ROOT / "src/kernel/entry.s", entry_o, fmt="elf32")
+        run_sh(["make", "bootloader", "kernel"], build_dir, env=env)
+        run_sh([tc["host_cc"], "tools/diskwrite.c", "-o", "diskwrite"], build_dir)
 
-        kmain_c = tmp / "kmain.c"
-        kmain_c.write_text(TEST_KMAIN_C)
-        kmain_o = tmp / "kmain.o"
-        run_cmd([
-            tc["cc"], "-g", "-c", "-m32", "-fno-pie", "-mno-sse", "-O2",
-            "-ffreestanding", "-nostdlib", "-fno-stack-protector",
-            "-I", str(REPO_ROOT / "tests/harness"),
-            str(kmain_c), "-o", str(kmain_o),
-        ])
+        kernel_elf = build_dir / "kernel.elf"
+        syms = parse_symbols(tc, kernel_elf)
+        bss_done_addr = find_bss_done_addr(tc, kernel_elf, syms["_start"])
+        data_vaddr, expected_data = read_elf_section_bytes(tc, kernel_elf, ".data")
 
-        kernel_elf = tmp / "kernel.elf"
-        run_cmd([
-            tc["ld"], "-T", str(REPO_ROOT / "linker.ld"),
-            str(entry_o), str(kmain_o),
-            "-melf_i386", "-o", str(kernel_elf), "-static",
-        ])
-
-        # Confirm test kernel mirrors real kernel.elf: non-page-aligned p_filesz,
-        # p_memsz > p_filesz, and non-zero debug bytes immediately after p_filesz.
-        ph = run_cmd([tc["readelf"], "-l", str(kernel_elf)]).stdout
+        # Confirm real kernel.elf still puts non-zero debug bytes after p_filesz.
+        ph = run_sh([tc["readelf"], "-l", str(kernel_elf)], build_dir)
         m = re.search(
             r"LOAD\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+"
             r"0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)",
             ph,
         )
         if not m:
-            raise RuntimeError(f"Could not parse LOAD header:\n{ph}")
+            raise RuntimeError(f"Failed to parse PT_LOAD:\n{ph}")
         p_offset, p_vaddr, p_filesz, p_memsz = (int(x, 16) for x in m.groups())
-        if p_memsz <= p_filesz or (p_filesz % 4096) == 0:
-            raise RuntimeError(
-                f"Test ELF layout unexpected: offset={hex(p_offset)} filesz={hex(p_filesz)} memsz={hex(p_memsz)}"
-            )
         raw_elf = kernel_elf.read_bytes()
-        trailing = raw_elf[p_offset + p_filesz : min(len(raw_elf), p_offset + p_memsz)]
-        if not any(trailing):
-            raise RuntimeError("Test ELF has no non-zero debug/symbol bytes after p_filesz")
+        assert p_memsz > p_filesz and any(raw_elf[p_offset + p_filesz : p_offset + min(p_memsz, len(raw_elf) - p_offset)])
 
-        # Create 64 MiB FAT32 raw disk image without sudo using diskwrite
-        image_bin = tmp / "image.bin"
-        shutil.copyfile(bootloader_bin, image_bin)
+        image_bin = build_dir / "image.bin"
+        shutil.copyfile(build_dir / "bin/bootloader.bin", image_bin)
         with open(image_bin, "r+b") as f:
             f.truncate(64 * 1024 * 1024)
-        # diskwrite expects basename with extension (writes kernel.elf -> root dir)
-        run_cmd([diskwrite, "kernel.elf", "-o", image_bin], cwd=tmp)
+        run_sh(["./diskwrite", "kernel.elf", "-o", "image.bin"], build_dir)
 
-        rc, out, timed_out = run_qemu(
-            ["-drive", f"format=raw,file={image_bin},if=ide,index=0", "-m", "256m"],
-            timeout=10,
+        sock_path = tmp / "gdb.sock"
+        qemu = subprocess.Popen(
+            [
+                tc["qemu"],
+                "-display", "none",
+                "-serial", "none",
+                "-monitor", "none",
+                "-no-reboot",
+                "-m", "256m",
+                "-drive", f"format=raw,file={image_bin},if=ide,index=0",
+                "-S",
+                "-gdb", f"unix:{sock_path},server,nowait",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
-        print(out)
-        if timed_out:
-            print("ISSUE #2 RESULT: FAIL (QEMU timed out)")
+
+        rsp = GdbRspClient(sock_path, timeout=15.0)
+        rsp.set_hw_bp(syms["_start"])
+        stop = rsp.cont()
+        if not stop.startswith(b"T") and not stop.startswith(b"S"):
+            raise RuntimeError(f"Did not stop at _start breakpoint: {stop!r}")
+        rsp.remove_hw_bp(syms["_start"])
+
+        eh_to_end_size = syms["_end"] - syms["_eh_frame"]
+        bss_size = syms["_end"] - syms["_bss"]
+        print(
+            f"TEST #2: _start={hex(syms['_start'])} bss_done={hex(bss_done_addr)} "
+            f"_data={hex(data_vaddr)} (len={hex(len(expected_data))}) "
+            f"_eh_frame={hex(syms['_eh_frame'])} _bss={hex(syms['_bss'])} _end={hex(syms['_end'])}"
+        )
+
+        # Check 1 (bootloader main.s alone, zero skipped bytes):
+        actual_data = rsp.read_mem(data_vaddr, len(expected_data))
+        if actual_data != expected_data:
+            print("FAIL: real .data section was corrupted before _start")
+            print("ISSUE #2 RESULT: FAIL")
             return 1
-        if rc == EXIT_PASS and "TEST_RESULT=PASS" in out:
-            print("ISSUE #2 RESULT: PASS")
-            return 0
-        print(f"ISSUE #2 RESULT: FAIL (rc={rc})")
-        return 1
+
+        nobits_buf = rsp.read_mem(syms["_eh_frame"], eh_to_end_size)
+        nz = find_first_nonzero(nobits_buf)
+        if nz is not None:
+            off, val, cnt = nz
+            print(
+                f"FAIL (bootloader main.s): [_eh_frame, _end) has {cnt} non-zero bytes; "
+                f"first at {hex(syms['_eh_frame'] + off)} (off={hex(off)}) val={hex(val)}"
+            )
+            print("ISSUE #2 RESULT: FAIL")
+            return 1
+        print(f"CHECK 1 PASS (main.s alone at _start): all {eh_to_end_size} bytes in [_eh_frame, _end) == 0, .data intact")
+
+        # Check 2 (entry.s alone, zero skipped bytes): pre-dirty ALL of [_bss, _end) with 0xA5.
+        if bss_done_addr == syms["_start"]:
+            print("FAIL (entry.s): _start has no BSS-clearing instructions before mov esp, stack_top")
+            print("ISSUE #2 RESULT: FAIL")
+            return 1
+
+        rsp.write_mem(syms["_bss"], b"\xa5" * bss_size)
+        dirty_check = rsp.read_mem(syms["_bss"], 16)
+        if dirty_check != b"\xa5" * 16:
+            raise RuntimeError("Failed to pre-dirty .bss before entry.s check")
+
+        rsp.set_hw_bp(bss_done_addr)
+        stop = rsp.cont()
+        if not stop.startswith(b"T") and not stop.startswith(b"S"):
+            raise RuntimeError(f"Did not stop at bss_done breakpoint: {stop!r}")
+        rsp.remove_hw_bp(bss_done_addr)
+
+        after_entry = rsp.read_mem(syms["_bss"], bss_size)
+        nz2 = find_first_nonzero(after_entry)
+        if nz2 is not None:
+            off, val, cnt = nz2
+            print(
+                f"FAIL (entry.s alone): [_bss, _end) has {cnt} non-zero bytes after pre-dirty; "
+                f"first at {hex(syms['_bss'] + off)} val={hex(val)}"
+            )
+            print("ISSUE #2 RESULT: FAIL")
+            return 1
+        print(f"CHECK 2 PASS (entry.s alone at bss_done): all {bss_size} bytes in [_bss, _end) == 0")
+
+        print("ISSUE #2 RESULT: PASS")
+        return 0
     finally:
+        if rsp:
+            try:
+                rsp.close()
+            except Exception:
+                pass
+        if qemu:
+            qemu.kill()
+            qemu.wait(timeout=5)
         shutil.rmtree(tmp, ignore_errors=True)
 
 

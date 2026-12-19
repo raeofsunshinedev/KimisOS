@@ -214,19 +214,20 @@ def main():
             "-melf_i386", "-o", str(elf), "-static",
         ])
 
-        for smp in (1, 2):
-            rc, out, timed_out = run_qemu(
-                ["-kernel", str(elf), "-m", "64m", "-smp", str(smp)],
-                timeout=8,
-            )
-            print(f"--- -smp {smp} ---")
-            print(out)
-            if timed_out:
-                print(f"ISSUE #34 RESULT: FAIL (QEMU timed out / deadlock on -smp {smp})")
-                return 1
-            if rc != EXIT_PASS or "TEST_RESULT=PASS" not in out:
-                print(f"ISSUE #34 RESULT: FAIL (rc={rc} on -smp {smp})")
-                return 1
+        # Single-CPU only: KimisOS does not perform AP (secondary CPU) bring-up yet,
+        # so running QEMU with -smp 2 would not actually execute code on a second CPU.
+        rc, out, timed_out = run_qemu(
+            ["-kernel", str(elf), "-m", "64m", "-smp", "1"],
+            timeout=8,
+        )
+        print("--- -smp 1 (single-CPU IRQ safety; no AP bring-up in KimisOS) ---")
+        print(out)
+        if timed_out:
+            print("ISSUE #34 RESULT: FAIL (QEMU timed out / deadlock on -smp 1)")
+            return 1
+        if rc != EXIT_PASS or "TEST_RESULT=PASS" not in out:
+            print(f"ISSUE #34 RESULT: FAIL (rc={rc} on -smp 1)")
+            return 1
 
         print("ISSUE #34 RESULT: PASS")
         return 0

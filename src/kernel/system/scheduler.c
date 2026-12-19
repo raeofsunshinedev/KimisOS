@@ -214,40 +214,87 @@ int32_t close_file_descriptor(uint32_t pid, int32_t fd){
     return -1;
 }
 
+#define FORK_KSTACK_PAGES 2
+
 void fork(cpu_registers_t *oldregs){
     cpu_registers_t regs = {0};
     oldregs->eax = 0;
     regs = *oldregs;
     regs.eax = 0;
-    
-    intptr_t new_pd = pm_alloc();
+
+    // Allocate a dedicated 2-page (8 KiB) shared-kernel stack before mapdup_full
+    // so any newly created kernel PDE is copied into the child address space.
+    void *child_kstack = kmalloc(FORK_KSTACK_PAGES);
+    if(!child_kstack || (uint32_t)child_kstack < 0xc0000000u ||
+       (uint32_t)child_kstack > 0xffc00000u - FORK_KSTACK_PAGES * PAGE_SIZE_BYTES){
+        if(child_kstack){
+            kfree(child_kstack);
+        }
+        oldregs->eax = (uint32_t)-1;
+        return;
+    }
+
+    uint32_t *cur_pd = (uint32_t *)0xfffff000u;
+    for(uint32_t i = 0; i < FORK_KSTACK_PAGES; i++){
+        uint32_t page_va = (uint32_t)child_kstack + i * PAGE_SIZE_BYTES;
+        uint32_t paddr = get_paddr((void *)page_va);
+        uint32_t pflags = get_pflags((void *)page_va);
+        if(!(pflags & PT_PRESENT)){
+            kfree(child_kstack);
+            oldregs->eax = (uint32_t)-1;
+            return;
+        }
+        cur_pd[page_va >> 22] |= PD_USER_RW;
+        map((void *)page_va, (void *)paddr, pflags | PT_PRESENT | PT_USER_RW);
+    }
+
+    uint32_t child_esp0 = (uint32_t)child_kstack + FORK_KSTACK_PAGES * PAGE_SIZE_BYTES - 16u;
+    cpu_registers_t *child_frame = (cpu_registers_t *)(child_esp0 - sizeof(cpu_registers_t));
+    regs.esp = (uint32_t)child_frame;
+    *child_frame = regs;
+
+    uint32_t new_pd = pm_alloc();
+    if(!new_pd){
+        kfree(child_kstack);
+        oldregs->eax = (uint32_t)-1;
+        return;
+    }
     intptr_t *new_pd_ptr = kmalloc_page_paddr(new_pd, 1);
-    
+    if(!new_pd_ptr){
+        pm_free(new_pd);
+        kfree(child_kstack);
+        oldregs->eax = (uint32_t)-1;
+        return;
+    }
+
     mapdup_full(new_pd_ptr);
-    
-    char *stack = kmalloc_page_paddr(get_paddr_in_pd((void*)oldregs->esp, new_pd_ptr), 1);
-    
-    // printf("Paddr: %x %x\n", get_paddr_in_pd((void*)oldregs->esp, new_pd_ptr), get_paddr((void*)oldregs->esp));
-    
-    memcpy((char *)&regs, stack, sizeof(regs));
     unmap(new_pd_ptr);
-    unmap(stack);
-    // unmap(stack - PAGE_SIZE_BYTES);
-    // regs.esp = ((uint32_t)kmalloc(8) + PAGE_SIZE_BYTES * 8) - 4 - sizeof(regs);
-    // regs.ebp = regs.esp;
-    // regs.eip = (uint32_t)function;
-    uint32_t retpid = spawn_new_process(regs, 0, 0, (void*)new_pd);
-    
+
+    // Keep interrupts off from enqueue until child metadata and esp0 are complete.
+    uint32_t eflags;
+    asm volatile("pushfl\n\tpopl %0\n\tcli" : "=r"(eflags) :: "memory");
+    uint32_t retpid = spawn_new_process(regs, 0, 0, (void *)new_pd);
+    if(retpid == (uint32_t)-1){
+        asm volatile("pushl %0\n\tpopfl" :: "r"(eflags) : "memory", "cc");
+        pm_free(new_pd);
+        kfree(child_kstack);
+        oldregs->eax = (uint32_t)-1;
+        return;
+    }
+
+    void **child_fds = processes[retpid].file_descriptors;
+    uint32_t child_max_fds = processes[retpid].max_descriptors;
     processes[retpid] = processes[current_pid];
     processes[retpid].cpuregs = regs;
     processes[retpid].parent = current_pid;
     processes[retpid].page_dir = (void *)new_pd;
-    processes[retpid].file_descriptors = kmalloc(1);
-    processes[retpid].max_descriptors = 1024;
-    
-    // printf("New process forked: EIP:%x, CR3: %x\n", regs.eip, new_pd);
+    processes[retpid].file_descriptors = child_fds;
+    processes[retpid].max_descriptors = child_max_fds;
+    processes[retpid].esp0 = (void *)child_esp0;
+    asm volatile("pushl %0\n\tpopfl" :: "r"(eflags) : "memory", "cc");
+
     oldregs->eax = retpid;
-    
+
     return;
 }
 

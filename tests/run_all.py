@@ -6,11 +6,13 @@ import sys
 from pathlib import Path
 
 TESTS = [
-    ("Issue #2  (.bss zero-init)", "test_issue_2_bss.py"),
-    ("Issue #34 (spinlock IRQ save/restore)", "test_issue_34_spinlock.py"),
+    ("Real OS boot (end-to-end incl. #91 + fork)", "test_real_boot.py"),
+    ("Issue #2  (.bss & NOBITS zero-init, zero skips)", "test_issue_2_bss.py"),
+    ("Issue #34 (spinlock single-CPU IRQ save/restore)", "test_issue_34_spinlock.py"),
     ("Issue #35 (TSS esp0 shared kernel stack)", "test_issue_35_tss.py"),
-    ("Issue #90 (load_elf_dynamic R_386_RELATIVE)", "test_issue_90_elf_reloc.py"),
+    ("Issue #90 (load_elf_dynamic + module_start NULL)", "test_issue_90_elf_reloc.py"),
     ("Issue #100 (exec safety & PD isolation)", "test_issue_100_exec.py"),
+    ("FAT sleeping mutex (blocking & handoff)", "test_fat_mutex.py"),
 ]
 
 

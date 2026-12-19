@@ -63,6 +63,7 @@ TEST_C = r'''
 #include "shared/memory.h"
 #include "shared/kstdlib.h"
 #include "system/elf.h"
+#include "system/modules.h"
 #include "generated_mods.h"
 
 /* Minimal stubs */
@@ -70,8 +71,30 @@ int fread(vfile_t *file, void *buf, uint64_t off, uint64_t count) {
     (void)file; (void)buf; (void)off; (void)count;
     return -1;
 }
+int fwrite(vfile_t *file, void *buf, uint64_t off, uint64_t count) {
+    (void)file; (void)buf; (void)off; (void)count;
+    return -1;
+}
+vfile_t *fopen(char *name) { (void)name; return 0; }
+vfile_t *fcreate(char *path, FS_FILE_FLAGS flags) { (void)path; (void)flags; return 0; }
+int fdelete(vfile_t *parent, char *child) { (void)parent; (void)child; return -1; }
+void install_irq_handler(void (*handler)(), uint8_t irqno) { (void)handler; (void)irqno; }
+uint8_t get_in_interrupt(void) { return 0; }
+void set_pid_blocked(uint32_t pid) { (void)pid; }
+void set_pid_unblocked(uint32_t pid) { (void)pid; }
+uint32_t get_current_pid(void) { return 0; }
+void vmlog(char *mod, char *str, uint32_t type, va_list vars) {
+    (void)mod; (void)str; (void)type; (void)vars;
+}
+vector_t *init_vector(void *vecptr, uint32_t sz, uint32_t elems, void *init) {
+    (void)vecptr; (void)sz; (void)elems; (void)init; return 0;
+}
+void *vector_get(uint32_t pos, vector_t *vec) { (void)pos; (void)vec; return 0; }
+void vector_push(vector_t *vec, void *elem) { (void)vec; (void)elem; }
+static uint32_t mlog_err_count = 0;
 void mlog(char *mod, char *str, uint32_t type, ...) {
-    (void)mod; (void)str; (void)type;
+    (void)mod; (void)str;
+    if (type == MLOG_ERR) mlog_err_count++;
 }
 void printf(char *fmt, ...) {
     va_list ap;
@@ -169,7 +192,14 @@ void test_main(void) {
     check_real_module("ifsm.elf", ifsm_elf, sizeof(ifsm_elf), ifsm_rel_offsets, ifsm_rel_count);
     check_real_module("part_mgr.elf", part_mgr_elf, sizeof(part_mgr_elf), part_mgr_rel_offsets, part_mgr_rel_count);
 
-    t_pass("load_elf_dynamic() applied all R_386_RELATIVE relocations correctly");
+    /* 3. Verify module_start() rejects invalid ELF cleanly without calling NULL */
+    uint8_t bad_elf[64];
+    for (uint32_t i = 0; i < sizeof(bad_elf); i++) bad_elf[i] = 0;
+    mlog_err_count = 0;
+    module_start(bad_elf);
+    T_ASSERT(mlog_err_count == 1, "module_start() must log MLOG_ERR and return when load_elf_dynamic() returns NULL");
+
+    t_pass("load_elf_dynamic() applied all R_386_RELATIVE relocations and module_start() handles NULL");
 }
 '''
 
@@ -254,6 +284,8 @@ def main():
 
         elf_o = tmp / "elf.o"
         compile_kernel_obj(tc, REPO_ROOT / "src/kernel/system/elf.c", elf_o)
+        mods_o = tmp / "modules.o"
+        compile_kernel_obj(tc, REPO_ROOT / "src/kernel/system/modules.c", mods_o)
         mem_o = tmp / "memory.o"
         compile_kernel_obj(tc, REPO_ROOT / "src/kernel/arch_i386/memory.c", mem_o)
 
@@ -272,7 +304,7 @@ def main():
         elf = tmp / "test_elf_reloc.elf"
         run_cmd([
             tc["ld"], "-T", str(REPO_ROOT / "tests/harness/harness.ld"),
-            str(boot_o), str(elf_o), str(mem_o), str(string_o), str(test_o),
+            str(boot_o), str(elf_o), str(mods_o), str(mem_o), str(string_o), str(test_o),
             "-melf_i386", "-o", str(elf), "-static",
         ])
 

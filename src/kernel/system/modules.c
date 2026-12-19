@@ -219,6 +219,10 @@ uint32_t dispatch_message(uint32_t message, ...){
 
 void module_start(void *ptr){
     void (*entry)(void* api, uint32_t version) = load_elf_dynamic(ptr, PT_SYS);
+    if(!entry){
+        mlog(MODULE_NAME, "Failed to load module ELF\n", MLOG_ERR);
+        return;
+    }
     (*entry)(module_api, 0);
 }
 void modules_init(){
