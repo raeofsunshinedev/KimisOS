@@ -152,14 +152,21 @@ void *umalloc(uint32_t size_pgs, void *cproc){
 }
 
 void *heap_alloc(uint32_t size_pgs){
+    
+    if(size_pgs == 0){
+        return 0;
+    }
+    
     uint32_t lock_flags = spinlock_acquire(&heap_lock);
     uint32_t max_index = heap_map_size * HEAP_ENTRIES_PER_INDEX;
     uint32_t start = 0;
+    uint8_t found_run = 0;
     for(uint32_t i = heap_first_free; i < max_index; i++){
         uint32_t index_data = get_heap_index(i);
         uint8_t found = 1;
         for(uint32_t j = 0; j < size_pgs; j++){
-            if(i + j > max_index){
+            if(i + j >= max_index){
+                spinlock_release(&heap_lock, lock_flags);
                 return 0;
             }
             if(get_heap_index(i+j)){
@@ -170,10 +177,12 @@ void *heap_alloc(uint32_t size_pgs){
         }
         if(found){
             start = i;
+            found_run = 1;
             break;
         }
+        
     }
-    if(start == 0 && get_heap_index(start)){
+    if(!found_run){
         spinlock_release(&heap_lock, lock_flags);
         return 0;
     }
@@ -439,7 +448,7 @@ uint32_t get_paddr_in_pd(void *vaddr, void *pd){
     }
     uint32_t *pt = kmalloc_page_paddr(pd_ptr[pd_index] & ~0xfff, 1);
     // printf("pd index: %d, %x\n", pd_index, vaddr);
-    intptr_t ret = pt[pt_index] & ~0x3ff;
+    intptr_t ret = pt[pt_index] & ~0xfff;
     unmap(pt);
     // printf("Returning: %x\n", ret);
     return ret;
