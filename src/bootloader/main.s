@@ -802,6 +802,8 @@ load_elf:
     .map_seg_l:
         cmp dword [ebx], 0
         je .exit
+        cmp dword [ebx], 1
+        jne .map_next
         mov esi, [ebx + 8]
         mov edi, [ebx + 4]
         add edi, [ebp - 8]
@@ -820,6 +822,33 @@ load_elf:
             inc edx
             cmp edx, ecx
             jb .mloop
+        ; Zero [p_filesz .. p_memsz) in-place via unreal-mode flat ds
+        mov ecx, [ebx + 20]
+        mov eax, [ebx + 16]
+        cmp ecx, eax
+        jbe .map_next
+        sub ecx, eax
+        mov edi, [ebp - 8]
+        add edi, [ebx + 4]
+        add edi, eax
+        mov edx, ecx
+        xor eax, eax
+        shr ecx, 2
+        jz .zero_tail
+        .zero_dwords:
+            mov [ds:edi], eax
+            add edi, 4
+            dec ecx
+            jnz .zero_dwords
+        .zero_tail:
+            mov ecx, edx
+            and ecx, 3
+            jz .map_next
+        .zero_bytes:
+            mov [ds:edi], al
+            inc edi
+            dec ecx
+            jnz .zero_bytes
         .map_next:
             add ebx, 32
             jmp .map_seg_l

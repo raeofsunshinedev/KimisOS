@@ -54,6 +54,29 @@ typedef struct{
 #define PROG_ENT_DYN 2
 #define PROG_ENT_INTERP 3
 
+typedef struct{
+    int32_t d_tag;
+    union{
+        uint32_t d_val;
+        uint32_t d_ptr;
+    } d_un;
+}__attribute__((packed)) elf32_dyn_t;
+
+typedef struct{
+    uint32_t r_offset;
+    uint32_t r_info;
+}__attribute__((packed)) elf32_rel_t;
+
+#define DT_NULL   0
+#define DT_REL    17
+#define DT_RELSZ  18
+#define DT_RELENT 19
+
+#define ELF32_R_TYPE(i) ((i) & 0xff)
+
+#define R_386_NONE     0
+#define R_386_RELATIVE 8
+
 //expects a buffer of the file data already prepared
 void *load_elf_dynamic(void *file_data, uint32_t map_flags);
 //expects a vfile_t *

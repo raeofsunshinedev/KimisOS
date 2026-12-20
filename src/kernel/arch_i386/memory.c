@@ -136,7 +136,7 @@ void *umalloc(uint32_t size_pgs, void *cproc){
 }
 
 void *heap_alloc(uint32_t size_pgs){
-    spinlock_acquire(&heap_lock);
+    uint32_t lock_flags = spinlock_acquire(&heap_lock);
     uint32_t max_index = heap_map_size * HEAP_ENTRIES_PER_INDEX;
     uint32_t start = 0;
     for(uint32_t i = heap_first_free; i < max_index; i++){
@@ -155,7 +155,7 @@ void *heap_alloc(uint32_t size_pgs){
         }
     }
     if(start == 0 && get_heap_index(start)){
-        spinlock_release(&heap_lock);
+        spinlock_release(&heap_lock, lock_flags);
         return 0;
     }
     for(uint32_t i = 0; i < size_pgs; i++){
@@ -163,14 +163,14 @@ void *heap_alloc(uint32_t size_pgs){
         set_heap_index(start + i, page_flags);
         // printf("%d @ %d\n", page_flags, start + i);
     }
-    spinlock_release(&heap_lock);
+    spinlock_release(&heap_lock, lock_flags);
     return heap_base + start * PAGE_SIZE_BYTES;
 }
 
 void *heap_free(void* addr){
     uint32_t heap_index = (addr - heap_base) >> 12;
     if(heap_index > heap_map_size * HEAP_ENTRIES_PER_INDEX) return 0;
-    spinlock_acquire(&heap_lock);
+    uint32_t lock_flags = spinlock_acquire(&heap_lock);
     while(get_heap_index(heap_index) & KMALLOC_LINK_LAST){
         heap_index--;
     }
@@ -183,7 +183,7 @@ void *heap_free(void* addr){
         
         heap_index++;
     }
-    spinlock_release(&heap_lock);
+    spinlock_release(&heap_lock, lock_flags);
     return 0;
 }
 
@@ -210,7 +210,7 @@ uint32_t checksum_pm_map(void)
 
 uint32_t pm_alloc(){
     // asm("cli");
-    spinlock_acquire(&pm_lock);
+    uint32_t lock_flags = spinlock_acquire(&pm_lock);
     for(uint32_t i = pm_first_free; i < mmap_count; i++){
         for(int j = 0; j < 8; j++){
             if(!(pm_map[i] & (1 << j))){
@@ -218,18 +218,18 @@ uint32_t pm_alloc(){
                 if(i > pm_first_free){
                     pm_first_free = i;
                 }
-                spinlock_release(&pm_lock);
+                spinlock_release(&pm_lock, lock_flags);
                 return (i << 3 | j) << 12;
             }
         }
     }
-    spinlock_release(&pm_lock);
+    spinlock_release(&pm_lock, lock_flags);
     return 0;
     // asm("sti");
 }
 uint32_t pm_alloc_index(uint32_t index){
     // asm("cli");
-    spinlock_acquire(&pm_lock);
+    uint32_t lock_flags = spinlock_acquire(&pm_lock);
     for(uint32_t i = 0; i < 2; i++){
         for(int j = 0; j < 8; j++){
             // if(!(pm_map[i] & (1 << j))){
@@ -237,7 +237,7 @@ uint32_t pm_alloc_index(uint32_t index){
                 // }
         }
     }
-    spinlock_release(&pm_lock);
+    spinlock_release(&pm_lock, lock_flags);
     return (index << 3) << 12;
     // asm("sti");
 }
@@ -245,7 +245,7 @@ uint32_t pm_alloc_64kaligned(){
     // asm("cli");
     uint32_t cont = 0;
     uint32_t current = 0;
-    spinlock_acquire(&pm_lock);
+    uint32_t lock_flags = spinlock_acquire(&pm_lock);
     for(uint32_t i = 0; i < mmap_count; i++){
         if(i & 1 && cont < 1){
             continue;
@@ -260,29 +260,29 @@ uint32_t pm_alloc_64kaligned(){
             }
         }
         if(cont == 1){
-            spinlock_release(&pm_lock);
+            spinlock_release(&pm_lock, lock_flags);
             return pm_alloc_index(current);
         }
         current = i;
         cont++;
     }
-    spinlock_release(&pm_lock);
+    spinlock_release(&pm_lock, lock_flags);
     return 0;
     // asm("sti");
 }
 void pm_free(uint32_t address){
-    spinlock_acquire(&pm_lock);
+    uint32_t lock_flags = spinlock_acquire(&pm_lock);
     pm_map[address >> 15] &= ~(1 << ((address>>12) & 7));
     if((address >> 15) < pm_first_free){
         pm_first_free = address >> 15;
     }
-    spinlock_release(&pm_lock);
+    spinlock_release(&pm_lock, lock_flags);
 }
 void pm_reserve(uint32_t address){
-    spinlock_acquire(&pm_lock);
+    uint32_t lock_flags = spinlock_acquire(&pm_lock);
     pm_map[address >> 15] |= 1 << ((address>>12) & 7);
     pm_first_free = address >> 15;
-    spinlock_release(&pm_lock);
+    spinlock_release(&pm_lock, lock_flags);
 }
 int pm_init(kernel_info_t *kernel_info){
     spinlock_init(&pm_lock);
@@ -428,7 +428,7 @@ void *kmalloc(uint32_t size_pgs){
     if(heap_base != 0){
         return heap_alloc(size_pgs);
     }
-    spinlock_acquire(&page_lock);
+    uint32_t lock_flags = spinlock_acquire(&page_lock);
     uint32_t i = 0xc0000000 >> 12; //4mb/4096 (start search at 1mb line)
     while(i < (1 << 22)){
         uint8_t found = 1;
@@ -447,22 +447,22 @@ void *kmalloc(uint32_t size_pgs){
             uint32_t physaddr = pm_alloc();
             if(physaddr == 0){
                 kfree((void *)(i<<22));
-                spinlock_release(&page_lock);
+                spinlock_release(&page_lock, lock_flags);
                 return 0;
             }
             map((void *)((i + j) << 12), (void*)physaddr, flags);
         }
         // asm("sti");
-        spinlock_release(&page_lock);
+        spinlock_release(&page_lock, lock_flags);
         return (void*)(i << 12);
     }
     // asm("sti");
-    spinlock_release(&page_lock);
+    spinlock_release(&page_lock, lock_flags);
     return 0;
 }
 void *kmalloc_page_paddr(uint32_t paddr, uint32_t size_pgs){
     uint32_t i = 0xc0000000 >> 12; //4mb/4096 (start search at 1mb line)
-    spinlock_acquire(&page_lock);
+    uint32_t lock_flags = spinlock_acquire(&page_lock);
     while(i < (1 << 22)){
         uint8_t found = 1;
         for(uint32_t j = 0; j < size_pgs; j++){
@@ -480,10 +480,10 @@ void *kmalloc_page_paddr(uint32_t paddr, uint32_t size_pgs){
             uint32_t physaddr = paddr + j * 4096;
             map((void *)((i + j) << 12), (void*)physaddr, flags);
         }
-        spinlock_release(&page_lock);
+        spinlock_release(&page_lock, lock_flags);
         return (void*)(i << 12);
     }
-    spinlock_release(&page_lock);
+    spinlock_release(&page_lock, lock_flags);
     return 0;
 }
 void *kfree(void *vaddr){
@@ -494,7 +494,7 @@ void *kfree(void *vaddr){
     if(!get_pflags(vaddr)){
         return 0;
     }
-    spinlock_acquire(&page_lock);
+    uint32_t lock_flags = spinlock_acquire(&page_lock);
     uint32_t addr = (uint32_t)vaddr;
     addr &= ~0xfff;
     while(get_pflags((void *)addr)&PT_LINK_L) addr -= 0x1000;
@@ -510,7 +510,7 @@ void *kfree(void *vaddr){
 
         addr += 0x1000;
     }
-    spinlock_release(&page_lock);
+    spinlock_release(&page_lock, lock_flags);
     return 0;
 }
 
