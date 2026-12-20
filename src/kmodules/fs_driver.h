@@ -56,6 +56,17 @@ typedef struct fsinfo_s{
     uint32_t trail_sig;
 }fsinfo_t;
 
+#define FAT_MUTEX_MAX_WAITERS 32
+
+typedef struct fat_mutex_s{
+    spinlock_t guard;
+    uint8_t locked;
+    uint32_t waiters[FAT_MUTEX_MAX_WAITERS];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+} fat_mutex_t;
+
 typedef struct fat_mount_s{
     fat32_bpb_t *bpb;
     vfile_t *mount_src;
@@ -66,7 +77,7 @@ typedef struct fat_mount_s{
         uint8_t fs_info_dirty:1;
     } flags;
     
-    spinlock_t spinlock;
+    fat_mutex_t mutex;
     
     uint32_t last_free_cluster_count;
     uint32_t fat_search_start;

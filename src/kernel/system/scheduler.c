@@ -43,15 +43,15 @@ void add_process_queue_nolock(uint32_t pid){
 }
 
 void add_process_queue(uint32_t pid){
-    spinlock_acquire(&proc_lock);
+    uint32_t lock_flags = spinlock_acquire(&proc_lock);
     add_process_queue_nolock(pid);
-    spinlock_release(&proc_lock);
+    spinlock_release(&proc_lock, lock_flags);
     return;
 }
 //Watch out for this function.
 void remove_process_queue(uint32_t pid){
     // asm("cli");
-    spinlock_acquire(&proc_lock);
+    uint32_t lock_flags = spinlock_acquire(&proc_lock);
     uint32_t last_queue_index = queue_length-1;
     uint32_t old_index = -1;
     for(uint32_t i = 0; i <= last_queue_index; i++){
@@ -64,14 +64,14 @@ void remove_process_queue(uint32_t pid){
     // printf("Queue length: %x\n", queue_length);
     if(old_index == last_queue_index || old_index > queue_length || old_index > PROCESS_COUNT){
         // asm("sti");
-        spinlock_release(&proc_lock);
+        spinlock_release(&proc_lock, lock_flags);
         return;
     }
     process_queue[old_index] = process_queue[last_queue_index];
     process_queue[last_queue_index] = 0;
     if(current_queue_index > 0)
         current_queue_index--;
-    spinlock_release(&proc_lock);
+    spinlock_release(&proc_lock, lock_flags);
     // asm("sti");
 }
 
@@ -91,6 +91,9 @@ cpu_registers_t *schedule(cpu_registers_t *regs){
         current_pid = process_queue[++current_queue_index % queue_length];
     }
     asm volatile("mov %0, %%cr3" : : "r"(processes[current_pid].page_dir));
+    if(processes[current_pid].esp0 && (uintptr_t)processes[current_pid].esp0 >= 0xc0000000u){
+        reset_tss_stack(processes[current_pid].esp0);
+    }
     cpu_registers_t *newregs = (cpu_registers_t*)processes[current_pid].cpuregs.esp;
     
     
@@ -101,12 +104,12 @@ cpu_registers_t *schedule(cpu_registers_t *regs){
 uint32_t spawn_new_process(cpu_registers_t defaultregs, char **argv, uint32_t argc, void *cr3){
     // asm("cli");
     uint32_t i = current_pid;
-    spinlock_acquire(&proc_lock);
+    uint32_t lock_flags = spinlock_acquire(&proc_lock);
     while(processes[i].flags.present){
         i++;
         if(i >= PROCESS_COUNT) i = 0;
         if(i == current_pid){
-            spinlock_release(&proc_lock);
+            spinlock_release(&proc_lock, lock_flags);
             return -1;
         }
     }
@@ -129,7 +132,7 @@ uint32_t spawn_new_process(cpu_registers_t defaultregs, char **argv, uint32_t ar
     processes[i] = new_proc;
     add_process_queue_nolock(i);
     // asm("sti");
-    spinlock_release(&proc_lock);
+    spinlock_release(&proc_lock, lock_flags);
     // printf("Spawned pid %d at eip %x\n", i, defaultregs.eip);
     return i;
 }
@@ -211,40 +214,87 @@ int32_t close_file_descriptor(uint32_t pid, int32_t fd){
     return -1;
 }
 
+#define FORK_KSTACK_PAGES 2
+
 void fork(cpu_registers_t *oldregs){
     cpu_registers_t regs = {0};
     oldregs->eax = 0;
     regs = *oldregs;
     regs.eax = 0;
-    
-    intptr_t new_pd = pm_alloc();
+
+    // Allocate a dedicated 2-page (8 KiB) shared-kernel stack before mapdup_full
+    // so any newly created kernel PDE is copied into the child address space.
+    void *child_kstack = kmalloc(FORK_KSTACK_PAGES);
+    if(!child_kstack || (uint32_t)child_kstack < 0xc0000000u ||
+       (uint32_t)child_kstack > 0xffc00000u - FORK_KSTACK_PAGES * PAGE_SIZE_BYTES){
+        if(child_kstack){
+            kfree(child_kstack);
+        }
+        oldregs->eax = (uint32_t)-1;
+        return;
+    }
+
+    uint32_t *cur_pd = (uint32_t *)0xfffff000u;
+    for(uint32_t i = 0; i < FORK_KSTACK_PAGES; i++){
+        uint32_t page_va = (uint32_t)child_kstack + i * PAGE_SIZE_BYTES;
+        uint32_t paddr = get_paddr((void *)page_va);
+        uint32_t pflags = get_pflags((void *)page_va);
+        if(!(pflags & PT_PRESENT)){
+            kfree(child_kstack);
+            oldregs->eax = (uint32_t)-1;
+            return;
+        }
+        cur_pd[page_va >> 22] |= PD_USER_RW;
+        map((void *)page_va, (void *)paddr, pflags | PT_PRESENT | PT_USER_RW);
+    }
+
+    uint32_t child_esp0 = (uint32_t)child_kstack + FORK_KSTACK_PAGES * PAGE_SIZE_BYTES - 16u;
+    cpu_registers_t *child_frame = (cpu_registers_t *)(child_esp0 - sizeof(cpu_registers_t));
+    regs.esp = (uint32_t)child_frame;
+    *child_frame = regs;
+
+    uint32_t new_pd = pm_alloc();
+    if(!new_pd){
+        kfree(child_kstack);
+        oldregs->eax = (uint32_t)-1;
+        return;
+    }
     intptr_t *new_pd_ptr = kmalloc_page_paddr(new_pd, 1);
-    
+    if(!new_pd_ptr){
+        pm_free(new_pd);
+        kfree(child_kstack);
+        oldregs->eax = (uint32_t)-1;
+        return;
+    }
+
     mapdup_full(new_pd_ptr);
-    
-    char *stack = kmalloc_page_paddr(get_paddr_in_pd((void*)oldregs->esp, new_pd_ptr), 1);
-    
-    // printf("Paddr: %x %x\n", get_paddr_in_pd((void*)oldregs->esp, new_pd_ptr), get_paddr((void*)oldregs->esp));
-    
-    memcpy((char *)&regs, stack, sizeof(regs));
     unmap(new_pd_ptr);
-    unmap(stack);
-    // unmap(stack - PAGE_SIZE_BYTES);
-    // regs.esp = ((uint32_t)kmalloc(8) + PAGE_SIZE_BYTES * 8) - 4 - sizeof(regs);
-    // regs.ebp = regs.esp;
-    // regs.eip = (uint32_t)function;
-    uint32_t retpid = spawn_new_process(regs, 0, 0, (void*)new_pd);
-    
+
+    // Keep interrupts off from enqueue until child metadata and esp0 are complete.
+    uint32_t eflags;
+    asm volatile("pushfl\n\tpopl %0\n\tcli" : "=r"(eflags) :: "memory");
+    uint32_t retpid = spawn_new_process(regs, 0, 0, (void *)new_pd);
+    if(retpid == (uint32_t)-1){
+        asm volatile("pushl %0\n\tpopfl" :: "r"(eflags) : "memory", "cc");
+        pm_free(new_pd);
+        kfree(child_kstack);
+        oldregs->eax = (uint32_t)-1;
+        return;
+    }
+
+    void **child_fds = processes[retpid].file_descriptors;
+    uint32_t child_max_fds = processes[retpid].max_descriptors;
     processes[retpid] = processes[current_pid];
     processes[retpid].cpuregs = regs;
     processes[retpid].parent = current_pid;
     processes[retpid].page_dir = (void *)new_pd;
-    processes[retpid].file_descriptors = kmalloc(1);
-    processes[retpid].max_descriptors = 1024;
-    
-    // printf("New process forked: EIP:%x, CR3: %x\n", regs.eip, new_pd);
+    processes[retpid].file_descriptors = child_fds;
+    processes[retpid].max_descriptors = child_max_fds;
+    processes[retpid].esp0 = (void *)child_esp0;
+    asm volatile("pushl %0\n\tpopfl" :: "r"(eflags) : "memory", "cc");
+
     oldregs->eax = retpid;
-    
+
     return;
 }
 
@@ -252,49 +302,238 @@ void *get_pid_esp0(uint32_t pid){
     return (void*)processes[pid].esp0;
 }
 
-int exec(char *filename, char **argv, uint32_t argc){
-    //open and read file {filename}
-    //then create a new address space, parse elf header and create
-    //a new schedulable entity
-    vfile_t *program = fopen(filename);
-    
-    uint32_t pd = (uint32_t)processes[current_pid].page_dir;
-    
-    uint32_t *pd_ptr = kmalloc_page_paddr(pd, 1);
-    
-    if(!program) return -1;
-    
-    for(uint32_t i = (0x400000 >> 22); i < (0xc0000000 >> 22); i++){
-        // map(pt_ptr, (void *)pd_ptr[i], PT_PRESENT);
-        uint32_t *pt_ptr = kmalloc_page_paddr(pd_ptr[i], 1);
-        for(uint32_t j = 0; j < 1024; j++){
-            pt_ptr[j] = 0;
+static inline uint32_t exec_read_cr3(void){
+    uint32_t cr3;
+    asm volatile("mov %%cr3, %0" : "=r"(cr3) :: "memory");
+    return cr3;
+}
+
+static inline void exec_write_cr3(uint32_t cr3){
+    asm volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+}
+
+static inline uint32_t exec_irq_save(void){
+    uint32_t eflags;
+    asm volatile("pushfl\n\tpopl %0\n\tcli" : "=r"(eflags) :: "memory");
+    return eflags;
+}
+
+static inline void exec_irq_restore(uint32_t eflags){
+    asm volatile("pushl %0\n\tpopfl" :: "r"(eflags) : "memory", "cc");
+}
+
+static void free_current_user_space(void){
+    uint32_t *pd = (uint32_t *)0xfffff000u;
+    for(uint32_t i = (0x400000u >> 22); i < (0xc0000000u >> 22); i++){
+        if(!(pd[i] & PD_PRESENT) || (pd[i] & PD_PAGE_SZ)){
+            continue;
         }
-        kfree(pt_ptr);
+        uint32_t pt_paddr = pd[i] & ~0xfffu;
+        uint32_t *pt = (uint32_t *)(0xffc00000u + i * PAGE_SIZE_BYTES);
+        for(uint32_t j = 0; j < 1024; j++){
+            if(pt[j] & PT_PRESENT){
+                uint32_t frame = pt[j] & ~0xfffu;
+                if(frame != 0){
+                    pm_free(frame);
+                }
+                pt[j] = 0;
+            }
+        }
+        if(pt_paddr != 0){
+            pm_free(pt_paddr);
+        }
+        pd[i] = 0;
+    }
+}
+
+static uint8_t free_user_space_in_pd(uint32_t pd_paddr){
+    uint32_t *pd_ptr = kmalloc_page_paddr(pd_paddr & ~0xfffu, 1);
+    if(!pd_ptr){
+        return 0;
+    }
+    uint8_t complete = 1;
+    for(uint32_t i = (0x400000u >> 22); i < (0xc0000000u >> 22); i++){
+        if(!(pd_ptr[i] & PD_PRESENT) || (pd_ptr[i] & PD_PAGE_SZ)){
+            continue;
+        }
+        uint32_t pt_paddr = pd_ptr[i] & ~0xfffu;
+        if(pt_paddr == 0){
+            pd_ptr[i] = 0;
+            continue;
+        }
+        uint32_t *pt_ptr = kmalloc_page_paddr(pt_paddr, 1);
+        if(!pt_ptr){
+            complete = 0;
+            continue;
+        }
+        for(uint32_t j = 0; j < 1024; j++){
+            if(pt_ptr[j] & PT_PRESENT){
+                uint32_t frame = pt_ptr[j] & ~0xfffu;
+                if(frame != 0){
+                    pm_free(frame);
+                }
+                pt_ptr[j] = 0;
+            }
+        }
+        unmap(pt_ptr);
+        pm_free(pt_paddr);
         pd_ptr[i] = 0;
     }
-    kfree(pd_ptr);
-    
+    unmap(pd_ptr);
+    return complete;
+}
+
+static uint8_t is_pd_in_use(uint32_t pd_paddr, uint32_t exclude_pid){
+    for(uint32_t i = 0; i < PROCESS_COUNT; i++){
+        if(i == exclude_pid){
+            continue;
+        }
+        if(processes[i].flags.present && (uint32_t)processes[i].page_dir == pd_paddr){
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint8_t is_valid_kernel_esp0(void *esp0, uint32_t pages){
+    uint32_t addr = (uint32_t)esp0;
+    if(addr < 0xc0000000u + 4u || addr >= 0xffc00000u){
+        return 0;
+    }
+    uint32_t top_page = (addr - 4u) & ~0xfffu;
+    if(top_page < 0xc0000000u + (pages - 1u) * PAGE_SIZE_BYTES){
+        return 0;
+    }
+    uint32_t *cur_pd = (uint32_t *)0xfffff000u;
+    for(uint32_t i = 0; i < pages; i++){
+        uint32_t page_va = top_page - i * PAGE_SIZE_BYTES;
+        if((cur_pd[page_va >> 22] & (PD_PRESENT | PD_USER_RW)) != (PD_PRESENT | PD_USER_RW)){
+            return 0;
+        }
+        uint32_t pflags = get_pflags((void *)page_va);
+        if((pflags & (PT_PRESENT | PT_USER_RW)) != (PT_PRESENT | PT_USER_RW)){
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void abort_new_pd(uint32_t new_pd, uint32_t old_pd, uint32_t old_cr3){
+    free_current_user_space();
+    uint32_t eflags = exec_irq_save();
+    processes[current_pid].page_dir = (void *)old_pd;
+    exec_write_cr3(old_cr3);
+    exec_irq_restore(eflags);
+    pm_free(new_pd);
+}
+
+int exec(char *filename, char **argv, uint32_t argc){
+    if(!filename){
+        return -1;
+    }
+
+    vfile_t *program = fopen(filename);
+    if(!program){
+        return -1;
+    }
+
+    uint32_t old_pd = (uint32_t)processes[current_pid].page_dir;
+    uint32_t old_cr3 = exec_read_cr3();
+
+    uint32_t new_pd = pm_alloc();
+    if(!new_pd){
+        fclose(program);
+        return -1;
+    }
+
+    uint32_t *new_pd_ptr = kmalloc_page_paddr(new_pd, 1);
+    if(!new_pd_ptr){
+        pm_free(new_pd);
+        fclose(program);
+        return -1;
+    }
+
+    for(uint32_t i = 0; i < 1024; i++){
+        new_pd_ptr[i] = 0;
+    }
+    // Copy identity PDE[0] and shared kernel PDEs after kmalloc_page_paddr so any
+    // newly allocated kernel PT is included, then point PDE[1023] at new_pd.
+    uint32_t *cur_pd = (uint32_t *)0xfffff000u;
+    new_pd_ptr[0] = cur_pd[0];
+    for(uint32_t i = (0xc0000000u >> 22); i < 1023; i++){
+        new_pd_ptr[i] = cur_pd[i];
+    }
+    new_pd_ptr[1023] = new_pd | PD_PRESENT | PD_USER_RW;
+    unmap(new_pd_ptr);
+
+    uint32_t eflags = exec_irq_save();
+    processes[current_pid].page_dir = (void *)new_pd;
+    exec_write_cr3(new_pd);
+    exec_irq_restore(eflags);
+
     void (*entry)() = load_elf(program, PT_PRESENT);
-    
-    void *stack = entry - 0x10000;
-    void *esp0 = (void *)(0xc0000000 - 0x10000);
-    // asm volatile("pushf\ncli");
-    for(uint32_t i = 0; i < 32; i++){
-        map(stack - i * PAGE_SIZE_BYTES, (void*)pm_alloc(), PT_USER_RW | PT_USER | PT_PRESENT);
+    fclose(program);
+
+    uint32_t entry_addr = (uint32_t)entry;
+    if(entry_addr < 0x00400000u || entry_addr >= 0xc0000000u){
+        abort_new_pd(new_pd, old_pd, old_cr3);
+        return -1;
     }
-    //probably overkill for a syscall stack
-    for(uint32_t i = 0; i < 8; i++){
-        map(esp0 - i * PAGE_SIZE_BYTES, (void*)pm_alloc(), PT_PRESENT);
+
+    uint32_t stack_top = 0xbfff0000u;
+    uint32_t stack_pages = 32;
+    uint32_t stack_base = stack_top - stack_pages * PAGE_SIZE_BYTES;
+    for(uint32_t i = 0; i < stack_pages; i++){
+        uint32_t page_va = stack_base + i * PAGE_SIZE_BYTES;
+        if(get_pflags((void *)page_va) & PT_PRESENT){
+            abort_new_pd(new_pd, old_pd, old_cr3);
+            return -1;
+        }
+        uint32_t frame = pm_alloc();
+        if(!frame){
+            abort_new_pd(new_pd, old_pd, old_cr3);
+            return -1;
+        }
+        map((void *)page_va, (void *)frame, PT_USER_RW | PT_USER | PT_PRESENT);
     }
-    // asm volatile("popf");
-    // entry();
-    // for(;;);
-    // printf("Assigning ESP0: %x\n", esp0);
+
+    uint32_t kstack_pages = 8;
+    void *esp0 = (void *)processes[current_pid].esp0;
+    if(!is_valid_kernel_esp0(esp0, kstack_pages)){
+        void *kstack = kmalloc(kstack_pages);
+        if(!kstack || (uint32_t)kstack < 0xc0000000u ||
+           (uint32_t)kstack > 0xffc00000u - kstack_pages * PAGE_SIZE_BYTES){
+            if(kstack){
+                kfree(kstack);
+            }
+            abort_new_pd(new_pd, old_pd, old_cr3);
+            return -1;
+        }
+        uint32_t *cur_pd_now = (uint32_t *)0xfffff000u;
+        for(uint32_t i = 0; i < kstack_pages; i++){
+            uint32_t page_va = (uint32_t)kstack + i * PAGE_SIZE_BYTES;
+            uint32_t paddr = get_paddr((void *)page_va);
+            uint32_t pflags = get_pflags((void *)page_va);
+            if(!(pflags & PT_PRESENT)){
+                kfree(kstack);
+                abort_new_pd(new_pd, old_pd, old_cr3);
+                return -1;
+            }
+            cur_pd_now[page_va >> 22] |= PD_USER_RW;
+            map((void *)page_va, (void *)paddr, pflags | PT_PRESENT | PT_USER_RW);
+        }
+        esp0 = (uint8_t *)kstack + kstack_pages * PAGE_SIZE_BYTES - 16u;
+    }
+
     processes[current_pid].esp0 = esp0;
-    
-    jump_usermode(stack - 4, entry);
-    // while(1);
+
+    if(old_pd != 0 && old_pd != 0x10000u && old_pd != new_pd && !is_pd_in_use(old_pd, current_pid)){
+        if(free_user_space_in_pd(old_pd)){
+            pm_free(old_pd);
+        }
+    }
+
+    jump_usermode((void *)(stack_top - 16u), entry);
     return 0;
 }
 void kill(uint32_t pid){
