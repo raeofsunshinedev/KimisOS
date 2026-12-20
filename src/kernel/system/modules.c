@@ -177,6 +177,7 @@ uint32_t va_dispatch_message(uint32_t message, va_list args){
             break;
         case MESSAGE_UNMOUNT_FS:
         case MESSAGE_PARTITON_DETECT:
+        case MESSAGE_PARTITION_REFRESH:
         case MESSAGE_DEVICE_REMOVE:
         case MESSAGE_DEVICE_ADD:
             srcfile = va_arg(args, vfile_t *);
@@ -197,6 +198,7 @@ uint32_t va_dispatch_message(uint32_t message, va_list args){
                 break;
             case MESSAGE_UNMOUNT_FS:
             case MESSAGE_PARTITON_DETECT:
+            case MESSAGE_PARTITION_REFRESH:
             case MESSAGE_DEVICE_REMOVE:
             case MESSAGE_DEVICE_ADD:
                 result = handler(message, srcfile);
