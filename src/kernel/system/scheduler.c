@@ -599,15 +599,19 @@ uint32_t thread_start(void (*function)()){
     regs.es = 0x18;
     regs.ss = 0x18;
     regs.eflags = 0x202;
-    regs.esp = ((uint32_t)kmalloc(8) + PAGE_SIZE_BYTES * 8) - 4 - sizeof(regs);
-    regs.ebp = regs.esp;
     regs.eip = (uint32_t)function;
+    
+    intptr_t stack_base = (intptr_t)kmalloc(8);
+    
+    regs.esp = ((uint32_t)stack_base + PAGE_SIZE_BYTES * 8) - 4 - sizeof(regs);
+    regs.ebp = regs.esp;
     memcpy((char *)&regs, (char*)regs.esp, sizeof(regs));
     uint32_t retpid = spawn_new_process(regs, 0, 0, (void *)0x10000);
+    if(retpid == 0 | retpid == -1){
+        kfree((void *)stack_base);
+        processes[retpid].esp0 = (void*)(stack_base + PAGE_SIZE_BYTES * 8) - 4;
+    }
     processes[retpid].parent = current_pid;
-    processes[retpid].file_descriptors = kmalloc(1);
-    processes[retpid].max_descriptors = 1024;
-    processes[retpid].esp0 = (void*)regs.esp;
     return retpid;
 }
 void thread_join(uint32_t thread_id, uint32_t *exit_code){
