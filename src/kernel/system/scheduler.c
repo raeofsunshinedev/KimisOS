@@ -76,7 +76,7 @@ void remove_process_queue(uint32_t pid){
 }
 
 cpu_registers_t *schedule(cpu_registers_t *regs){
-    if(queue_length == 1){
+    if(queue_length == 0){
         printf("No active processes. Adding one\n");
         add_process_queue(0);
     }
