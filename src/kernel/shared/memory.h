@@ -78,11 +78,11 @@ uint32_t pm_alloc_64kaligned();
 void *kmalloc_page_paddr(uint32_t paddr, uint32_t size);
 
 inline void set_cr3(void *cr3){
-    asm volatile("mov %0, %%eax; mov %%eax, %%cr3":: "r"(cr3));
+    asm volatile("mov %0, %%cr3":: "r"(cr3) : "memory");
 }
 inline void *get_cr3(){
     void *cr3;
-    asm volatile("mov %%cr3, %%eax;mov %%eax, %0": "=r"(cr3));
+    asm volatile("mov %%cr3, %0": "=r"(cr3) : : "memory");
     return cr3;
 }
 int pm_init(kernel_info_t *kernel_info);

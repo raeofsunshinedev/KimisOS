@@ -49,7 +49,7 @@ uint8_t memory_locked(){
 uint32_t pm_first_free = 0;
 
 inline uint8_t get_heap_index(uint32_t index){
-    if (index >= heap_map_size * HEAP_ENTRIES_PER_INDEX) return 0;
+    if (index >= heap_map_size * HEAP_ENTRIES_PER_INDEX) return -1;
     return (heap_map[index / HEAP_ENTRIES_PER_INDEX] >> ((index % HEAP_ENTRIES_PER_INDEX) * HEAP_ENTRY_SIZE_BITS)) & ((1 << HEAP_ENTRY_SIZE_BITS) - 1);
 }
 
@@ -159,6 +159,9 @@ void *heap_alloc(uint32_t size_pgs){
         uint32_t index_data = get_heap_index(i);
         uint8_t found = 1;
         for(uint32_t j = 0; j < size_pgs; j++){
+            if(i + j > max_index){
+                return 0;
+            }
             if(get_heap_index(i+j)){
                 found = 0;
                 i += j;
@@ -335,11 +338,29 @@ int pm_init(kernel_info_t *kernel_info){
     }
     
     // printf("%x", pm_map);
-    void *kernel_addr = (void *)_start;
+    void *kernel_addr = &_start;
     while(get_paddr(kernel_addr)){
     
         pm_reserve(get_paddr(kernel_addr));
         kernel_addr += 0x1000;
+    }
+
+    if(kernel_info && kernel_info->initrd && kernel_info->initrd->ptr && kernel_info->initrd->size){
+        uint32_t initrd_start = (uint32_t)kernel_info->initrd->ptr & ~0xfffu;
+        uint32_t initrd_raw_start = (uint32_t)kernel_info->initrd->ptr;
+        uint32_t initrd_size = kernel_info->initrd->size;
+        uint32_t initrd_end = initrd_size > (0xffffffffu - initrd_raw_start)
+            ? 0xffffffffu
+            : initrd_raw_start + initrd_size;
+        for(uint32_t addr = initrd_start; addr < initrd_end; addr += 0x1000){
+            if(addr >= memory_limit){
+                break;
+            }
+            pm_reserve(addr);
+            if(addr >= 0xfffff000u){
+                break;
+            }
+        }
     }
     return 0;
 }
