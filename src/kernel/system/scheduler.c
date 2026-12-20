@@ -22,6 +22,12 @@ volatile process_t *get_process(uint32_t pid){
 
 void scheduler_init(){
     processes = kmalloc((PROCESS_COUNT * sizeof(process_t) + 4095) / 4096);
+    
+    if(!processes){
+        PANIC("Could not allocate scheduler table\n");
+        return;
+    }
+    
     for(uint32_t i = 0; i < PROCESS_COUNT; i++){
         processes[i].flags.present = 0;
         process_queue[i] = 0;
