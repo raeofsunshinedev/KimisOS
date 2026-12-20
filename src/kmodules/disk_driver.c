@@ -782,6 +782,7 @@ uint8_t ata_identify(uint32_t index, uint16_t disk){
     new_file->id = index;
     new_file->fileops = &ide_fileops;
     new_file->block_size_bytes = 512;
+    new_file->size = drives[index].size_sectors * 512ULL;
     puts(api, "KIDM", "Valid Drive!\n");
     api(MODULE_API_DISPATCH_MESSAGE, (uint32_t)MESSAGE_DEVICE_ADD, new_file);
     return 0;
@@ -842,6 +843,30 @@ void ide_init(uint32_t BARS[5]){
     
 }
 
+/*
+ * Populates out with metadata for an IDE disk device file, reporting total
+ * drive size in bytes based on IDENTIFY sector count.
+ * Returns 0 on success, -1 on invalid arguments.
+ */
+static int disk_stat(vfile_t *file, dirent_t *out){
+    if(!file || !out || file->id >= 32){
+        return -1;
+    }
+    memclr((char *)out, sizeof(dirent_t));
+    uint32_t name_len = strlen(file->name);
+    if(name_len >= sizeof(out->name)){
+        name_len = sizeof(out->name) - 1;
+    }
+    memcpy(file->name, out->name, name_len);
+    out->name[name_len] = 0;
+    out->size = drives[file->id].size_sectors * (file->block_size_bytes ? (uint64_t)file->block_size_bytes : 512ULL);
+    out->flags = file->flags;
+    out->permissions = file->permissions;
+    out->owner_uid = file->owner_uid;
+    out->owner_gid = file->owner_gid;
+    return 0;
+}
+
 void init(KOS_MAPI_FP module_api, uint32_t api_version){
     api = module_api;
     api(MODULE_API_PRINT, MODULE_NAME, "KIDM Storage Driver Module v0.1.0\nSupported interfaces: \n- PATA\n");
@@ -863,6 +888,8 @@ void init(KOS_MAPI_FP module_api, uint32_t api_version){
         read_disk,
         0,
         0,
+        0,
+        disk_stat,
     };
     
     // api(MODULE_API_ADDINT, 0, module_data.key, int_handler);

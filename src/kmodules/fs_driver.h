@@ -135,3 +135,6 @@ typedef struct fat_lfn_s{
 
 int fat32_read(vfile_t *file, void *buffer, uint64_t offset, uint64_t count);
 int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count);
+int fat32_readdir(vfile_t *file, dirent_t *buffer, uint32_t offset, uint32_t count);
+int fat32_stat(vfile_t *file, dirent_t *out);
+int32_t fat32_unmount(vfile_t *mountfile);

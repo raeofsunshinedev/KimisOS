@@ -102,7 +102,41 @@ vfile_t *rfopen(char *name, vfile_t *dir){
     return dir->fileops->rfopen(name, dir);
 }
 
-int readdir(vfile_t* file, vfile_t* buffer, uint32_t offset, uint32_t count){
+/*
+ * Reads up to count directory entries from file starting at entry index offset.
+ * Returns the number of entries written to buffer, or -1 on error.
+ */
+int readdir(vfile_t *file, dirent_t *buffer, uint32_t offset, uint32_t count){
+    if(!file || !buffer || !file->fileops || !file->fileops->readdir){
+        return -1;
+    }
+    return file->fileops->readdir(file, buffer, offset, count);
+}
+
+/*
+ * Populates out with metadata for file. Uses the driver's stat callback when
+ * present, and falls back to the vfile_t fields otherwise (e.g. device files).
+ * Returns 0 on success, -1 on error.
+ */
+int fstat(vfile_t *file, dirent_t *out){
+    if(!file || !out){
+        return -1;
+    }
+    if(file->fileops && file->fileops->stat){
+        return file->fileops->stat(file, out);
+    }
+    memclr((char *)out, sizeof(dirent_t));
+    uint32_t name_len = strlen(file->name);
+    if(name_len >= sizeof(out->name)){
+        name_len = sizeof(out->name) - 1;
+    }
+    memcpy(file->name, out->name, name_len);
+    out->name[name_len] = 0;
+    out->size = file->size;
+    out->flags = file->flags;
+    out->permissions = file->permissions;
+    out->owner_uid = file->owner_uid;
+    out->owner_gid = file->owner_gid;
     return 0;
 }
 

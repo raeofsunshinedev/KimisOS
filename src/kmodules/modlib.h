@@ -74,6 +74,15 @@ typedef enum fs_flags{
     FS_FILE_MOUNT = 0x100, // MUST be assigned to any file that represents a physical filesystem or physical device.
 }FS_FILE_FLAGS;
 
+typedef struct dirent_s{
+    char name[256];
+    uint64_t size;
+    uint16_t flags;
+    uint16_t permissions;
+    uint8_t owner_uid;
+    uint8_t owner_gid;
+} dirent_t;
+
 typedef struct fileops{
     struct virtual_file *(*create)(struct virtual_file *parent, char *path, FS_FILE_FLAGS flags);
     int (*delete)(struct virtual_file *parent, char *child);
@@ -83,6 +92,8 @@ typedef struct fileops{
     void (*close)(struct virtual_file *file);
     // int (*readdir)(struct virtual_file* file, struct virtual_file *buffer, uint32_t count, uint32_t offset);
     struct virtual_file *(*rfopen)(char *name, struct virtual_file *parent);
+    int (*readdir)(struct virtual_file *file, dirent_t *buffer, uint32_t offset, uint32_t count);
+    int (*stat)(struct virtual_file *file, dirent_t *out);
 } fileops_t;
 
 //note: this is EXACTLY 256 bytes. This is for simplicity's sake.

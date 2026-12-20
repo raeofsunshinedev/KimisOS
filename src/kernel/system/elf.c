@@ -201,7 +201,7 @@ void *load_elf_dynamic(void *file_data, uint32_t map_flags){
 
 void load_segment_static(vfile_t *file, program_entry_t entry, uint32_t map_flags){
     (void)map_flags;
-    printf("entry type: %x, size in memory: %x, size in file: %x, vaddr: %x, Offset in file:%x\n", entry.type, entry.msize, entry.fsize, entry.vaddr, entry.data_offset);
+    // printf("entry type: %x, size in memory: %x, size in file: %x, vaddr: %x, Offset in file:%x\n", entry.type, entry.msize, entry.fsize, entry.vaddr, entry.data_offset);
     if(entry.type != PROG_ENT_LOAD || entry.msize == 0){
         return;
     }
@@ -282,8 +282,8 @@ void *load_elf(vfile_t *file, uint32_t map_flags){
         load_segment_static(file, program_header[i], map_flags);
     }
     
-    printf("Returning entry at %x\n", header->entry_offset);
-    printf("Code at entry offset: %x\n", *(uint32_t*)(header->entry_offset));
+    // printf("Returning entry at %x\n", header->entry_offset);
+    // printf("Code at entry offset: %x\n", *(uint32_t*)(header->entry_offset));
     
     return (void *)(header->entry_offset);
 }

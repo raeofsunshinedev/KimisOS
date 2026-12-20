@@ -174,7 +174,7 @@ int32_t allocate_file_descriptor(uint32_t pid, vfile_t *file){
     
     int32_t fd = -1;
     
-    for(uint32_t i = 1; i < proc->max_descriptors; i++){
+    for(uint32_t i = 0; i < proc->max_descriptors; i++){
         if(!file_descriptors[i]){
             file_descriptors[i] = file;
             fd = i;
@@ -536,7 +536,12 @@ int exec(char *filename, char **argv, uint32_t argc){
     jump_usermode((void *)(stack_top - 16u), entry);
     return 0;
 }
-void kill(uint32_t pid){
+
+uint32_t wait_pid(uint32_t waiter, uint32_t waiting_on){
+    
+}
+
+void kill(uint32_t pid, uint32_t exit_code){
     uint32_t pd = (uint32_t)processes[pid].page_dir;
     // uint32_t *pd_ptr = kmalloc(1);
     // uint32_t *pt_ptr = kmalloc(1);
@@ -558,8 +563,12 @@ void kill(uint32_t pid){
     }
     kfree(pd_ptr);
     pm_free(pd);
-    processes[pid].flags.present = 0;
+    processes[pid].flags.present = 1;
     processes[pid].page_dir = 0;
+    processes[pid].flags.blocked = 1;
+    processes[pid].flags.exited = 1;
+    processes[pid].exit_value = exit_code;
+    
     // printf("Removing from queue\n");
     remove_process_queue(pid);
     // printf("Returning!\n");

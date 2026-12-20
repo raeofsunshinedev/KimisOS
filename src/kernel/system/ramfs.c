@@ -14,6 +14,8 @@ fileops_t ramfs_ops =
     // ramfs_open,
     ramfs_close,
     ramfs_rfopen,
+    ramfs_readdir,
+    ramfs_stat,
 };
 
 vfile_t root_dir = {"/", FS_FILE_IS_DIR | FS_FILE_SYSTEM, &ramfs_ops, 0};
@@ -178,8 +180,155 @@ int ramfs_translate_dir(vfile_t *file, void *buffer, uint64_t offset, uint64_t c
     return to_copy * sizeof(vfile_t);
 }
 
-int ramfs_delete(vfile_t *parent, char *child){
+/*
+ * Populates out with metadata from a RAMFS vfile_t.
+ * Returns 0 on success, -1 on invalid arguments.
+ */
+int ramfs_stat(vfile_t *file, dirent_t *out){
+    if(!file || !out){
+        return -1;
+    }
+    memclr((char *)out, sizeof(dirent_t));
+    uint32_t name_len = strlen(file->name);
+    if(name_len >= sizeof(out->name)){
+        name_len = sizeof(out->name) - 1;
+    }
+    memcpy(file->name, out->name, name_len);
+    out->name[name_len] = 0;
+    out->size = file->size;
+    out->flags = file->flags;
+    out->permissions = file->permissions;
+    out->owner_uid = file->owner_uid;
+    out->owner_gid = file->owner_gid;
     return 0;
+}
+
+/*
+ * Reads up to count directory entries from a RAMFS directory starting at
+ * valid entry index offset. Returns the number of entries copied, or -1.
+ */
+int ramfs_readdir(vfile_t *file, dirent_t *buffer, uint32_t offset, uint32_t count){
+    if(!file || !buffer || !(file->flags & FS_FILE_IS_DIR)){
+        return -1;
+    }
+    if(count == 0 || !file->private){
+        return 0;
+    }
+    vfile_t **dirents = (vfile_t **)file->private;
+    uint32_t slot_count = file->size / sizeof(vfile_t *);
+    uint32_t seen = 0;
+    uint32_t written = 0;
+    for(uint32_t i = 0; i < slot_count && written < count; i++){
+        if(!dirents[i]){
+            continue;
+        }
+        if(seen < offset){
+            seen++;
+            continue;
+        }
+        seen++;
+        ramfs_stat(dirents[i], &buffer[written]);
+        written++;
+    }
+    return (int)written;
+}
+
+/*
+ * Deletes child from a RAMFS directory, descending across subdirectories and
+ * delegating into mounted filesystems. Refuses to delete mounts, non-empty
+ * directories, or files with active references. Returns 0 on success, -1 on error.
+ */
+int ramfs_delete(vfile_t *parent, char *child){
+    if(!parent || !child || !child[0] || !(parent->flags & FS_FILE_IS_DIR)){
+        return -1;
+    }
+    char *copy = kmalloc((strlen(child) + 4096) / 4096);
+    if(!copy){
+        return -1;
+    }
+    strcpy(child, copy);
+    char *rel = copy;
+    if(rel[0] == '/'){
+        rel++;
+    }
+    uint32_t len = strlen(rel);
+    if(len > 0 && rel[len - 1] == '/'){
+        rel[len - 1] = 0;
+    }
+    if(!rel[0]){
+        kfree(copy);
+        return -1;
+    }
+
+    uint32_t slash = 0;
+    while(rel[slash] && rel[slash] != '/'){
+        slash++;
+    }
+    if(rel[slash] == '/'){
+        rel[slash] = 0;
+        char *rest = rel + slash + 1;
+        vfile_t *next = search_dir(rel, parent);
+        if(!next){
+            kfree(copy);
+            return -1;
+        }
+        int res = -1;
+        if(next->flags & FS_FILE_MOUNT){
+            if(next->fileops && next->fileops->delete){
+                res = next->fileops->delete(next, rest);
+            }
+        }
+        else{
+            res = ramfs_delete(next, rest);
+        }
+        kfree(copy);
+        return res;
+    }
+
+    vfile_t **children = (vfile_t **)parent->private;
+    if(!children){
+        kfree(copy);
+        return -1;
+    }
+    uint32_t slot_count = parent->size / sizeof(vfile_t *);
+    int res = -1;
+    for(uint32_t i = 0; i < slot_count; i++){
+        vfile_t *target = children[i];
+        if(!target || strcmp(target->name, rel)){
+            continue;
+        }
+        if(target->flags & FS_FILE_MOUNT){
+            break;
+        }
+        if(target->refcount > 0){
+            break;
+        }
+        if(target->flags & FS_FILE_IS_DIR){
+            uint8_t non_empty = 0;
+            vfile_t **sub = (vfile_t **)target->private;
+            if(sub){
+                uint32_t sub_slots = target->size / sizeof(vfile_t *);
+                for(uint32_t j = 0; j < sub_slots; j++){
+                    if(sub[j]){
+                        non_empty = 1;
+                        break;
+                    }
+                }
+            }
+            if(non_empty){
+                break;
+            }
+        }
+        if(target->private){
+            kfree(target->private);
+        }
+        kfree(target);
+        children[i] = 0;
+        res = 0;
+        break;
+    }
+    kfree(copy);
+    return res;
 }
 int ramfs_write(vfile_t *file, char *buffer, uint64_t offset, uint64_t count){
     //file->private can be null here, as ramfs_resize will handle assigning if it is not already assigned
@@ -200,7 +349,9 @@ int ramfs_read(vfile_t *file, char *buffer, uint64_t offset, uint64_t count){
 //     return 0;
 // }
 void ramfs_close(vfile_t *file){
-    file->refcount--;
+    if(file && file->refcount > 0){
+        file->refcount--;
+    }
     return;
 }
 vfile_t *ramfs_rfopen(char *name, vfile_t *parent){

@@ -144,7 +144,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
     switch(regs->eax){
         case KOS_INT_EXIT:
             printf("Exiting with code: %x on pid %d\n", regs->ebx, get_current_pid());
-            kill(get_current_pid());
+            kill(get_current_pid(), regs->ebx);
             // reset_tss_stack(regs);
             regs = schedule(0);
             break;
@@ -173,7 +173,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             }
             volatile process_t *cproc = get_process(get_current_pid());
             
-            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors || regs->ebx == 0){
+            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors){
                 regs->eax = 0;
                 break;
             }
@@ -191,7 +191,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             }
             cproc = get_process(get_current_pid());
             
-            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors || regs->ebx == 0){
+            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors){
                 regs->eax = 0;
                 break;
             }
@@ -224,7 +224,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
                 regs->eax = -1;
                 break;
             }
-            if(regs->ecx < 0x400000 || regs->ecx > 0xc0000000 || !get_paddr((void*)regs->ecx)){
+            if(regs->ecx < 0x400000 || regs->ecx > 0xc0000000){
                 regs->eax = -1;
                 break;
             }

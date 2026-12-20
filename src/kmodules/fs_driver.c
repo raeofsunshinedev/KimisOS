@@ -246,7 +246,7 @@ uint32_t fat32_build_filename_long(uint32_t start_index, char *filename, fat_dir
         return start_index;
     }
     uint32_t index = start_index;
-    while((dir_data[index].flags & FAT32_LONG_FILE_NAME) && dir_data[index].name[0]){
+    while(dir_data[index].flags == FAT32_LONG_FILE_NAME && dir_data[index].name[0] && (uint8_t)dir_data[index].name[0] != 0xe5){
         fat_lfn_t *lfn_ent = (fat_lfn_t *)&(dir_data[index]);
         uint32_t filename_index_start = ((lfn_ent->entry_no & 0x3f) - 1) * LFN_ENTRY_CHAR_COUNT; //Strip `last entry` flag and zero index
         
@@ -514,7 +514,6 @@ vfile_t *fat32_open(char *path, vfile_t *parent){
             file->dirent_cluster = 0;
             file->dirent_offset = 0;
             strcpy(parent->name, file->filename);
-            api(MODULE_API_PRINT, MODULE_NAME, "Test mount id:%x\n", sizeof(fat_open_file_t));
             file->mount_index = parent->id;
             fat_mount_t mount = fat32_mounts[parent->id];
             file->refcount = 1;
@@ -536,6 +535,13 @@ vfile_t *fat32_open(char *path, vfile_t *parent){
     to_return->block_size_bytes = 0;
     to_return->refcount = 1;
     to_return->size = file->size_bytes;
+    memclr(to_return->name, sizeof(to_return->name));
+    uint32_t name_len = strlen(file->filename);
+    if(name_len >= sizeof(to_return->name)){
+        name_len = sizeof(to_return->name) - 1;
+    }
+    memcpy(file->filename, to_return->name, name_len);
+    to_return->name[name_len] = 0;
     // api(MODULE_API_PRINT, MODULE_NAME, "to return: %x\n", to_return);
     return to_return;
 }
@@ -580,8 +586,6 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
         file_to_create++;
     }
     
-    api(MODULE_API_PRINT, MODULE_NAME, "File to create: %s | Parent dir path: %s | Passed path: %s\n", file_to_create, trunc_path, path);
-    
     vfile_t *parent_dir = parent;
     if(file_to_create != trunc_path){
         //if the file to create is not the entire path that has been passed, try and find the proper directory
@@ -599,8 +603,6 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
     */
     const uint32_t CHARS_PER_LFN = 13;
     uint32_t lfn_count = (filename_len + CHARS_PER_LFN - 1) / CHARS_PER_LFN;
-    
-    api(MODULE_API_PRINT, MODULE_NAME, "Total dirents required: %d\n", lfn_count);
     
     uint32_t cluster_count = 0;
     fat_open_file_t *parent_dir_of = parent_dir->private;
@@ -636,7 +638,6 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
             last_cluster = cluster;
             cluster = fat32_get_next_cluster(cluster, parent->id);
         }
-        api(MODULE_API_PRINT, MODULE_NAME, "Cluster count: %x\n", cluster_count);
         buffer = malloc(api, ((cluster_size_bytes * cluster_count) + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES);
         if(!buffer){
             free(api, trunc_path);
@@ -677,7 +678,6 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
         lfn_count = 0;
     }
     uint32_t total_dirents = lfn_count + 1; //account for the dirent
-    api(MODULE_API_PRINT, MODULE_NAME, "Total dirents required: %d (needs_lfn: %d)\n", total_dirents, needs_lfn);
 
     uint32_t found = 0;
     uint32_t free_index = (uint32_t)-1;
@@ -719,7 +719,6 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
     }
     
     if(!found ||(free_index + total_dirents) > dir_entry_count){
-        api(MODULE_API_PRINT, MODULE_NAME, "Directory full! extending...\n");
         uint32_t new_cluster = fat32_get_free_cluster(parent->id);
         fat32_set_next_cluster(new_cluster, FAT32_EOC, parent->id);
         if(!new_cluster){
@@ -738,8 +737,6 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
         dir_entry_count += cluster_size_bytes/sizeof(fat_dirent_t);
         free(api, old_buffer);
     }
-    
-    api(MODULE_API_PRINT, MODULE_NAME, "Found free dirent at %x, needed %d consecutive\n", free_index, total_dirents);
     
     fat_dirent_t *dirents_to_write = malloc(api, (total_dirents * sizeof(fat_dirent_t) + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES);
     uint32_t name_pos = 0;
@@ -795,7 +792,6 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
         }
         fat_lfn_t *lfn_ent = (fat_lfn_t*)(&dirents_to_write[i]);
         *lfn_ent = (fat_lfn_t){0};
-        api(MODULE_API_PRINT, MODULE_NAME, "Making lfn entry: %d in series of %d\n", i, total_dirents);
         for(uint32_t j = 0; j < 5 && file_to_create[name_pos]; j++){
             lfn_ent->name0[j] = file_to_create[name_pos++];
         }
@@ -805,17 +801,10 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
         for(uint32_t j = 0; j < 2 && file_to_create[name_pos]; j++){
             lfn_ent->name2[j] = file_to_create[name_pos++];
         }
-        char tb[33] = {0};
-        for(uint32_t i = 0; i < 32; i++){
-            tb[i] = ((char*)lfn_ent)[i];
-            if(tb[i] == 0) tb[i] = 0x20;
-        }
-        api(MODULE_API_PRINT, MODULE_NAME, "Test: %s, name pos: %x\n", tb, sizeof(fat_lfn_t));
         lfn_ent->entry_no = i + 1;
         lfn_ent->checksum = checksum;
         lfn_ent->attribute = 0xf;
         if(i == total_dirents - 2){
-            api(MODULE_API_PRINT, MODULE_NAME, "Final filename entry!\n");
             lfn_ent->entry_no |= 0x40;
         }
     }
@@ -823,10 +812,8 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
         if(i == total_dirents - 1){
             //write final dirent
             buffer[i + free_index] = dirents_to_write[total_dirents - 1];
-            api(MODULE_API_PRINT, MODULE_NAME, "Pos: %x\n", total_dirents - 1);
             break;
         }
-        api(MODULE_API_PRINT, MODULE_NAME, "Pos: %x\n", total_dirents - 1 - i);
         buffer[i + free_index] = dirents_to_write[total_dirents - 2 - i];
     }
     fat32_write(parent_dir, buffer, 0, cluster_size_bytes * cluster_count);
@@ -838,8 +825,321 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
     return fat32_open(path, parent);
 }
 
+/*
+ * Reads an entire FAT32 directory cluster chain into a newly allocated buffer.
+ * Writes the cluster count to *out_clusters. Returns NULL on error or empty chain.
+ */
+static fat_dirent_t *fat32_read_dir_chain(uint32_t start_cluster, uint32_t mount_index, uint32_t *out_clusters){
+    fat_mount_t *mount = &fat32_mounts[mount_index];
+    uint32_t cluster_size_bytes = mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster;
+    uint32_t cluster_count = 0;
+    uint32_t cluster = start_cluster;
+    while(cluster >= 2 && cluster < FAT32_EOC_MIN){
+        cluster_count++;
+        cluster = fat32_get_next_cluster(cluster, mount_index);
+    }
+    if(cluster_count == 0){
+        *out_clusters = 0;
+        return 0;
+    }
+    uint32_t total_bytes = cluster_count * cluster_size_bytes;
+    fat_dirent_t *buffer = malloc(api, (total_bytes + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES);
+    if(!buffer){
+        *out_clusters = 0;
+        return 0;
+    }
+    cluster = start_cluster;
+    uint32_t idx = 0;
+    while(cluster >= 2 && cluster < FAT32_EOC_MIN && idx < cluster_count){
+        uint64_t read_offset = (mount->data_start_sector + ((cluster - 2) * mount->bpb->sectors_per_cluster)) * mount->bpb->bytes_per_sector;
+        fread(api, mount->mount_src, (char *)buffer + idx * cluster_size_bytes, read_offset, cluster_size_bytes);
+        cluster = fat32_get_next_cluster(cluster, mount_index);
+        idx++;
+    }
+    *out_clusters = cluster_count;
+    return buffer;
+}
+
+/*
+ * Populates out with metadata for an open FAT32 file or directory.
+ * Returns 0 on success, -1 on error.
+ */
+int fat32_stat(vfile_t *file, dirent_t *out){
+    if(!file || !out || !file->private){
+        return -1;
+    }
+    fat_open_file_t *open_file = (fat_open_file_t *)file->private;
+    memclr((char *)out, sizeof(dirent_t));
+
+    const char *src_name = open_file->filename[0] ? open_file->filename : file->name;
+    uint32_t max_src = open_file->filename[0] ? (sizeof(open_file->filename) - 1) : (sizeof(file->name) - 1);
+    uint32_t len = 0;
+    while(len < max_src && len < sizeof(out->name) - 1 && src_name[len]){
+        out->name[len] = src_name[len];
+        len++;
+    }
+    out->name[len] = 0;
+
+    out->size = open_file->size_bytes;
+    if(open_file->dirent_cluster == 0){
+        out->flags = FS_FILE_IS_DIR | FS_FILE_MOUNT;
+    }
+    else{
+        out->flags = translate_fat32_flags_to_vfile(open_file->file_flags);
+    }
+    out->permissions = file->permissions;
+    out->owner_uid = file->owner_uid;
+    out->owner_gid = file->owner_gid;
+    return 0;
+}
+
+/*
+ * Reads up to count directory entries from a FAT32 directory starting at valid
+ * entry index offset. Decodes both LFN and 8.3 short entries.
+ * Returns the number of entries written to buffer, or -1 on error.
+ */
+int fat32_readdir(vfile_t *file, dirent_t *buffer, uint32_t offset, uint32_t count){
+    if(!file || !buffer || !file->private){
+        return -1;
+    }
+    fat_open_file_t *open_file = (fat_open_file_t *)file->private;
+    if(!(file->flags & (FS_FILE_IS_DIR | FS_FILE_MOUNT)) &&
+       !(open_file->file_flags & FAT32_DIRECTORY) &&
+       open_file->dirent_cluster != 0){
+        return -1;
+    }
+    if(count == 0){
+        return 0;
+    }
+
+    uint32_t mount_index = open_file->mount_index;
+    fat_mount_t *mount = &fat32_mounts[mount_index];
+    if(!mount->bpb){
+        return -1;
+    }
+    uint32_t start_cluster = open_file->first_cluster ? open_file->first_cluster : mount->bpb->root_dir_cluster;
+    uint32_t cluster_count = 0;
+    fat_dirent_t *dir_data = fat32_read_dir_chain(start_cluster, mount_index, &cluster_count);
+    if(!dir_data){
+        return 0;
+    }
+
+    uint32_t cluster_size_bytes = mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster;
+    uint32_t entry_count = (cluster_count * cluster_size_bytes) / sizeof(fat_dirent_t);
+    uint32_t seen = 0;
+    uint32_t written = 0;
+
+    for(uint32_t i = 0; i < entry_count && written < count; i++){
+        if(dir_data[i].name[0] == 0){
+            break;
+        }
+        if((uint8_t)dir_data[i].name[0] == 0xe5){
+            continue;
+        }
+
+        char entry_name[256] = {0};
+        if(dir_data[i].flags == FAT32_LONG_FILE_NAME){
+            i = fat32_build_filename_long(i, entry_name, dir_data);
+            if(i >= entry_count || dir_data[i].name[0] == 0){
+                break;
+            }
+            if((uint8_t)dir_data[i].name[0] == 0xe5){
+                continue;
+            }
+        }
+        else{
+            fat32_copy_short_filename(i, entry_name, dir_data);
+        }
+
+        if(dir_data[i].flags == FAT32_VOLUME_ID){
+            continue;
+        }
+
+        if(seen < offset){
+            seen++;
+            continue;
+        }
+        seen++;
+
+        dirent_t *dst = &buffer[written];
+        memclr((char *)dst, sizeof(dirent_t));
+        uint32_t len = strlen(entry_name);
+        if(len >= sizeof(dst->name)){
+            len = sizeof(dst->name) - 1;
+        }
+        memcpy(entry_name, dst->name, len);
+        dst->name[len] = 0;
+        dst->size = dir_data[i].size;
+        dst->flags = translate_fat32_flags_to_vfile(dir_data[i].flags);
+        dst->permissions = 0;
+        dst->owner_uid = 0;
+        dst->owner_gid = 0;
+        written++;
+    }
+
+    free(api, dir_data);
+    return (int)written;
+}
+
+/*
+ * Deletes a file or empty directory inside a FAT32 directory.
+ * Marks the directory entry and any preceding LFN entries as 0xE5, writes the
+ * directory back, and frees the entry's FAT cluster chain.
+ * Returns 0 on success, -1 on error.
+ */
 int fat32_delete(vfile_t *file, char *child){
-    
+    if(!file || !child || !child[0] || !file->private){
+        return -1;
+    }
+
+    char *copy = malloc(api, (strlen(child) + PAGE_SIZE_BYTES) / PAGE_SIZE_BYTES);
+    if(!copy){
+        return -1;
+    }
+    char *rel = child;
+    if(rel[0] == '/'){
+        rel++;
+    }
+    strcpy(rel, copy);
+    uint32_t copy_len = strlen(copy);
+    if(copy_len > 0 && copy[copy_len - 1] == '/'){
+        copy[copy_len - 1] = 0;
+    }
+    if(!copy[0]){
+        free(api, copy);
+        return -1;
+    }
+
+    char *leaf = copy + strlen(copy) - 1;
+    while(leaf > copy && *leaf != '/'){
+        leaf--;
+    }
+    vfile_t *parent_dir = file;
+    if(*leaf == '/'){
+        *leaf = 0;
+        leaf++;
+        parent_dir = fat32_open(copy, file);
+        if(!parent_dir || !parent_dir->private){
+            free(api, copy);
+            return -1;
+        }
+    }
+
+    if(!strcmp(leaf, ".") || !strcmp(leaf, "..")){
+        free(api, copy);
+        return -1;
+    }
+
+    fat_open_file_t *parent_of = (fat_open_file_t *)parent_dir->private;
+    uint32_t mount_index = parent_of->mount_index;
+    fat_mount_t *mount = &fat32_mounts[mount_index];
+    if(!mount->bpb){
+        free(api, copy);
+        return -1;
+    }
+    uint32_t cluster_size_bytes = mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster;
+    uint32_t start_cluster = parent_of->first_cluster ? parent_of->first_cluster : mount->bpb->root_dir_cluster;
+
+    uint32_t cluster_count = 0;
+    fat_dirent_t *dir_data = fat32_read_dir_chain(start_cluster, mount_index, &cluster_count);
+    if(!dir_data){
+        free(api, copy);
+        return -1;
+    }
+
+    uint32_t entry_count = (cluster_count * cluster_size_bytes) / sizeof(fat_dirent_t);
+    int result = -1;
+
+    for(uint32_t i = 0; i < entry_count; i++){
+        if(dir_data[i].name[0] == 0){
+            break;
+        }
+        if((uint8_t)dir_data[i].name[0] == 0xe5){
+            continue;
+        }
+
+        uint32_t lfn_start = i;
+        char entry_name[256] = {0};
+        if(dir_data[i].flags == FAT32_LONG_FILE_NAME){
+            i = fat32_build_filename_long(i, entry_name, dir_data);
+            if(i >= entry_count || dir_data[i].name[0] == 0){
+                break;
+            }
+            if((uint8_t)dir_data[i].name[0] == 0xe5){
+                continue;
+            }
+        }
+        else{
+            fat32_copy_short_filename(i, entry_name, dir_data);
+        }
+
+        if(dir_data[i].flags == FAT32_VOLUME_ID){
+            continue;
+        }
+
+        if(strcmp(entry_name, leaf)){
+            continue;
+        }
+
+        uint32_t target_cluster = ((uint32_t)dir_data[i].cluster_high << 16) | dir_data[i].cluster_low;
+        if((dir_data[i].flags & FAT32_DIRECTORY) && target_cluster >= 2 && target_cluster < FAT32_EOC_MIN){
+            uint32_t sub_clusters = 0;
+            fat_dirent_t *sub_data = fat32_read_dir_chain(target_cluster, mount_index, &sub_clusters);
+            if(sub_data){
+                uint32_t sub_entries = (sub_clusters * cluster_size_bytes) / sizeof(fat_dirent_t);
+                uint8_t non_empty = 0;
+                for(uint32_t j = 0; j < sub_entries; j++){
+                    if(sub_data[j].name[0] == 0){
+                        break;
+                    }
+                    if((uint8_t)sub_data[j].name[0] == 0xe5 || sub_data[j].flags == FAT32_VOLUME_ID || sub_data[j].flags == FAT32_LONG_FILE_NAME){
+                        continue;
+                    }
+                    char sub_name[256] = {0};
+                    fat32_copy_short_filename(j, sub_name, sub_data);
+                    if(strcmp(sub_name, ".") && strcmp(sub_name, "..")){
+                        non_empty = 1;
+                        break;
+                    }
+                }
+                free(api, sub_data);
+                if(non_empty){
+                    break;
+                }
+            }
+        }
+
+        for(uint32_t k = lfn_start; k <= i; k++){
+            dir_data[k].name[0] = (char)0xe5;
+        }
+
+        uint32_t wcluster = start_cluster;
+        uint32_t idx = 0;
+        while(wcluster >= 2 && wcluster < FAT32_EOC_MIN && idx < cluster_count){
+            uint64_t write_offset = (mount->data_start_sector + ((wcluster - 2) * mount->bpb->sectors_per_cluster)) * mount->bpb->bytes_per_sector;
+            fwrite(api, mount->mount_src, (char *)dir_data + idx * cluster_size_bytes, write_offset, cluster_size_bytes);
+            wcluster = fat32_get_next_cluster(wcluster, mount_index);
+            idx++;
+        }
+
+        if(target_cluster >= 2 && target_cluster < FAT32_EOC_MIN){
+            fat_mutex_lock(&mount->mutex);
+            uint32_t c = target_cluster;
+            while(c >= 2 && c < FAT32_EOC_MIN){
+                uint32_t next = fat32_get_next_cluster(c, mount_index);
+                fat32_set_next_cluster(c, 0, mount_index);
+                c = next;
+            }
+            fat_mutex_unlock(&mount->mutex);
+        }
+
+        result = 0;
+        break;
+    }
+
+    free(api, dir_data);
+    free(api, copy);
+    return result;
 }
 
 int dirent_writeback(vfile_t *file){
@@ -849,8 +1149,6 @@ int dirent_writeback(vfile_t *file){
 
     size_t dirents_per_cluster = cluster_size_bytes/sizeof(fat_dirent_t);
     uint32_t dirent_index = open_file->dirent_offset;
-    api(MODULE_API_PRINT, MODULE_NAME, "Dirent Cluster: %x, Index: %x, Dirent cluster offset from root cluster: %x, Total Dirents per cluster: %x\n", open_file->dirent_cluster, dirent_index, dirent_index/dirents_per_cluster, dirents_per_cluster);
-    
     
     uint32_t cluster = open_file->dirent_cluster;
     for(uint32_t i = 0; i < dirent_index/dirents_per_cluster; i++){
@@ -862,7 +1160,6 @@ int dirent_writeback(vfile_t *file){
         }
         cluster = fat32_get_next_cluster(cluster, open_file->mount_index);
     }
-    api(MODULE_API_PRINT, MODULE_NAME, "Cluster: %x\n", cluster);
     fat_dirent_t *dir = malloc(api, 1);
     uint64_t cluster_offset_bytes = ((cluster - 2) * cluster_size_bytes) + mount->data_start_sector * mount->bpb->bytes_per_sector;
     fread(api, mount->mount_src, dir, cluster_offset_bytes, PAGE_SIZE_BYTES);
@@ -878,7 +1175,6 @@ int dirent_writeback(vfile_t *file){
 }
 
 int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
-    puts(api, MODULE_NAME, "write called!\n");
     fat_open_file_t *open_file = file->private;
     fat_mount_t *mount = &fat32_mounts[open_file->mount_index];
     uint32_t first_cluster = open_file->first_cluster;
@@ -899,7 +1195,6 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
     uint32_t clusters_until_start = offset / cluster_size_bytes;
     uint32_t clusters_to_write = (count + cluster_size_bytes - 1)/ cluster_size_bytes;
 #endif
-    api(MODULE_API_PRINT, MODULE_NAME, "File name: %s | First cluster: %x | Clusters until start: %x | Clusters to write: %x\n", open_file->filename, first_cluster, clusters_until_start, clusters_to_write);
     uint32_t current_cluster = first_cluster;
     uint32_t last_cluster = 0;
     // uint32_t free = fat32_get_free_cluster(open_file->mount_index);
@@ -1126,9 +1421,13 @@ uint32_t fat32_mount(vfile_t *dev_file, char *destination, uint32_t offset){
     }
     
     fat_open_file_t *root_dir = malloc(api, 1);
-    
+    memclr((char *)root_dir, sizeof(fat_open_file_t));
     root_dir->first_cluster = bpb->root_dir_cluster;
     root_dir->mount_index = index;
+    root_dir->file_flags = FAT32_DIRECTORY;
+    root_dir->dirent_cluster = 0;
+    root_dir->size_bytes = 0;
+    strcpy(mountfile->name, root_dir->filename);
     
     mountfile->fileops = &fat32_fileops;
     mountfile->id = index;
@@ -1142,6 +1441,47 @@ uint32_t fat32_mount(vfile_t *dev_file, char *destination, uint32_t offset){
     
     return 0;
 }
+
+/*
+ * Unmounts a FAT32 mountfile: flushes the dirty FAT cache to disk, frees mount
+ * resources, clears the mount slot, and detaches mountfile->fileops.
+ * Returns 0 on success, -1 on error.
+ */
+int32_t fat32_unmount(vfile_t *mountfile){
+    if(!mountfile || mountfile->fileops != &fat32_fileops){
+        return -1;
+    }
+    uint32_t index = mountfile->id;
+    if(index >= MAX_MOUNT_COUNT || !fat32_mounts[index].bpb){
+        return -1;
+    }
+    fat_mount_t *mount = &fat32_mounts[index];
+
+    fat_mutex_lock(&mount->mutex);
+    if(mount->fat_cache && mount->flags.cache_dirty){
+        uint32_t fat_start = mount->fat_start_sector * mount->mount_src->block_size_bytes;
+        uint32_t min_fat_index = mount->fat_cache_start;
+        fwrite(api, mount->mount_src, mount->fat_cache, fat_start + min_fat_index * sizeof(uint32_t), FAT_CACHE_SIZE_ENTRIES * sizeof(uint32_t));
+        mount->flags.cache_dirty = 0;
+    }
+    if(mount->fat_cache){
+        free(api, mount->fat_cache);
+        mount->fat_cache = 0;
+    }
+    if(mount->bpb){
+        free(api, mount->bpb);
+        mount->bpb = 0;
+    }
+    fat_mutex_unlock(&mount->mutex);
+
+    if(mountfile->private){
+        free(api, mountfile->private);
+        mountfile->private = 0;
+    }
+    mountfile->fileops = 0;
+    *mount = (fat_mount_t){0};
+    return 0;
+}
     
 int32_t message_handler(uint32_t message, ...){
     va_list args;
@@ -1152,7 +1492,10 @@ int32_t message_handler(uint32_t message, ...){
         char *dest = va_arg(args, char *);
         uint32_t offset = va_arg(args, uint32_t);
         return fat32_mount(device, dest, offset);
-        // return 0;
+    }
+    if(message == MESSAGE_UNMOUNT_FS){
+        vfile_t *mountfile = va_arg(args, vfile_t *);
+        return fat32_unmount(mountfile);
     }
     return -1;
 }
@@ -1179,7 +1522,9 @@ void init(KOS_MAPI_FP module_api, uint32_t api_version){
         fat32_write,
         fat32_read,
         fat32_close,
-        fat32_open
+        fat32_open,
+        fat32_readdir,
+        fat32_stat
     };
     
     return;

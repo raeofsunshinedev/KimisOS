@@ -7,7 +7,7 @@
 #define ABSOLUT_FD_MAX 65536
 
 typedef struct{
-    
+    char name[32];
     char **argv;
     uint32_t argc;
     cpu_registers_t cpuregs;
@@ -16,12 +16,17 @@ typedef struct{
         uint8_t blocked :1;
         uint8_t system  :1;
         uint8_t cpu_lvl :1;
-        uint8_t priority:3;
+        uint8_t priority:2;
         uint8_t present :1;
         uint8_t ran     :1;
+        uint8_t exited  :1;
     }flags;
+    
     void **file_descriptors;
     uint32_t max_descriptors;
+    
+    uint32_t waiting_on;
+    
     uint32_t exit_value;
     uint32_t thread_id;
     uint32_t parent;
@@ -32,7 +37,7 @@ typedef struct{
     void* esp0;
 }process_t;
 
-#define PROCESS_COUNT 0x10000
+#define PROCESS_COUNT 0x1000
 
 cpu_registers_t* schedule(cpu_registers_t *regs);
 void scheduler_init();
@@ -48,7 +53,7 @@ void *get_pid_esp0(uint32_t pid);
 uint32_t get_pid_pd(uint32_t pid);
 
 int exec(char *filename, char **argv, uint32_t argc);
-void kill(uint32_t pid);
+void kill(uint32_t pid, uint32_t exit_code);
 void fork(cpu_registers_t *oldregs);
 
 volatile process_t *get_process(uint32_t pid);
