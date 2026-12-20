@@ -55,6 +55,7 @@ uint32_t get_pid_pd(uint32_t pid);
 int exec(char *filename, char **argv, uint32_t argc);
 void kill(uint32_t pid, uint32_t exit_code);
 void fork(cpu_registers_t *oldregs);
+uint32_t wait_pid(uint32_t waiter, uint32_t waiting_on);
 
 volatile process_t *get_process(uint32_t pid);
 

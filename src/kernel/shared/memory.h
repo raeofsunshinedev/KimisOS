@@ -110,3 +110,4 @@ void mapdup_full(void *pd);
 void map_in_pd(void *vaddr, void *paddr, uint32_t flags, void *pd);
 
 void *umalloc(uint32_t size_pgs, void *proc);
+uint8_t memory_locked();

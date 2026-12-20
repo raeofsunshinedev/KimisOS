@@ -42,6 +42,9 @@ void scheduler_init(){
 uint32_t timer = 0;
 
 void add_process_queue_nolock(uint32_t pid){
+    if(queue_length >= PROCESS_COUNT){
+        return;
+    }
     asm volatile ("" : : :"memory");
     process_queue[queue_length] = pid;
     queue_length++;
@@ -56,29 +59,32 @@ void add_process_queue(uint32_t pid){
 }
 //Watch out for this function.
 void remove_process_queue(uint32_t pid){
-    // asm("cli");
     uint32_t lock_flags = spinlock_acquire(&proc_lock);
-    uint32_t last_queue_index = queue_length-1;
-    uint32_t old_index = -1;
-    for(uint32_t i = 0; i <= last_queue_index; i++){
-        if(process_queue[i] == pid){
-            old_index = i;
-            process_queue[i] = 0;
-        }
-    }
-    queue_length--;
-    // printf("Queue length: %x\n", queue_length);
-    if(old_index == last_queue_index || old_index > queue_length || old_index > PROCESS_COUNT){
-        // asm("sti");
+    if(queue_length == 0){
         spinlock_release(&proc_lock, lock_flags);
         return;
     }
-    process_queue[old_index] = process_queue[last_queue_index];
+    uint32_t last_queue_index = queue_length - 1;
+    uint32_t old_index = (uint32_t)-1;
+    for(uint32_t i = 0; i <= last_queue_index; i++){
+        if(process_queue[i] == pid){
+            old_index = i;
+            break;
+        }
+    }
+    if(old_index == (uint32_t)-1){
+        spinlock_release(&proc_lock, lock_flags);
+        return;
+    }
+    queue_length--;
+    if(old_index != last_queue_index){
+        process_queue[old_index] = process_queue[last_queue_index];
+    }
     process_queue[last_queue_index] = 0;
-    if(current_queue_index > 0)
-        current_queue_index--;
+    if(current_queue_index >= queue_length && queue_length > 0){
+        current_queue_index = 0;
+    }
     spinlock_release(&proc_lock, lock_flags);
-    // asm("sti");
 }
 
 cpu_registers_t *schedule(cpu_registers_t *regs){
@@ -87,14 +93,45 @@ cpu_registers_t *schedule(cpu_registers_t *regs){
         add_process_queue(0);
     }
     if (regs) processes[current_pid].cpuregs = *regs;
-    current_queue_index++;
-    if(current_queue_index >= queue_length){
-        current_queue_index = 0;
+    
+    uint32_t wait_count = 0;
+    
+    
+    while(wait_count < queue_length){
+        current_queue_index = (current_queue_index + 1) % queue_length;
+        while(processes[process_queue[current_queue_index]].waiting_on){
+            uint32_t result = wait_pid(process_queue[current_queue_index], processes[process_queue[current_queue_index]].waiting_on);
+            wait_count += (result == -1);
+            
+            if(result <= UINT8_MAX){
+                ((cpu_registers_t *)processes[process_queue[current_queue_index]].cpuregs.esp)->eax = result;
+                break;
+            }
+            current_queue_index++;
+            current_queue_index %= queue_length;
+            if(wait_count == queue_length){
+                current_pid = 0;
+                break;
+            }
+            
+            
+        }
+        
+        
+        // current_queue_index++;
+        if(current_queue_index >= queue_length){
+            current_queue_index = 0;
+        }
+        current_pid = process_queue[current_queue_index % queue_length];
+        //if the queue length is more than one, do not run the idle process.
+        if(queue_length > 1 && current_pid == 0){
+            wait_count++;
+            continue;
+        }
+        break;
     }
-    current_pid = process_queue[current_queue_index % queue_length];
-    //if the queue length is more than one, do not run the idle process.
-    if(queue_length > 1 && current_pid == 0){
-        current_pid = process_queue[++current_queue_index % queue_length];
+    if(wait_count >= queue_length){
+        current_pid = 0;
     }
     asm volatile("mov %0, %%cr3" : : "r"(processes[current_pid].page_dir));
     if(processes[current_pid].esp0 && (uintptr_t)processes[current_pid].esp0 >= 0xc0000000u){
@@ -555,36 +592,72 @@ int exec(char *filename, char **argv, uint32_t argc){
 
 uint32_t wait_pid(uint32_t waiter, uint32_t waiting_on){
     
+    if(waiter == 0 || waiter >= PROCESS_COUNT || waiting_on == 0 || waiting_on >= PROCESS_COUNT){
+        return -1;
+    }
+    
+    if(!processes[waiting_on].flags.exited || !processes[waiting_on].flags.present || memory_locked()){
+        return -1;
+    }
+    
+    //free cr3 and stack
+    uint32_t pd = (uint32_t)processes[waiting_on].page_dir;
+    // uint32_t *pd_ptr = kmalloc_page_paddr(pd, 1);
+    
+    if(pd != 0 && pd != 0x10000 && !is_pd_in_use(pd, waiting_on)){
+        if(free_user_space_in_pd(pd)){
+            pm_free(pd);
+        }
+    }
+    
+    //last 4 pages are id mapped
+    // kfree(pd_ptr);
+    uint32_t exit_code = processes[waiting_on].exit_value;
+    
+    
+    // processes[waiting_on].flags.present = 0;
+    processes[waiting_on].page_dir = 0;
+    
+    if(processes[waiting_on].esp0){
+        kfree(processes[waiting_on].esp0);
+        processes[waiting_on].esp0 = 0;
+    }
+    
+    processes[waiting_on].flags = (struct pflags){0};
+    
+    processes[waiter].waiting_on = 0;
+    return exit_code & 0xff;
 }
 
 void kill(uint32_t pid, uint32_t exit_code){
-    uint32_t pd = (uint32_t)processes[pid].page_dir;
-    // uint32_t *pd_ptr = kmalloc(1);
-    // uint32_t *pt_ptr = kmalloc(1);
-    // kfree(pt_ptr);
-    // kfree(pd_ptr);
-    // map(pd_ptr, pd, PT_PRESENT);
-    uint32_t *pd_ptr = kmalloc_page_paddr(pd, 1);
-    //last 4 pages are id mapped
-    for(uint32_t i = (0x400000 >> 22); i < (0xc0000000 >> 22); i++){
-        // map(pt_ptr, (void *)pd_ptr[i], PT_PRESENT);
-        uint32_t *pt_ptr = kmalloc_page_paddr(pd_ptr[i], 1);
-        for(uint32_t j = 0; j < 1024; j++){
-            uint32_t pt_paddr = pt_ptr[j] & ~(0xfff);
-            pm_free(pt_paddr);
-        }
-        kfree(pt_ptr);
-        pm_free((pd_ptr[i] & ~0xfff));
-        pd_ptr[i] = 0;
+    
+    if(pid >= PROCESS_COUNT){
+        return;
     }
-    kfree(pd_ptr);
-    pm_free(pd);
+    
+    if(!processes[pid].flags.present || processes[pid].flags.exited) return;
+    
     processes[pid].flags.present = 1;
-    processes[pid].page_dir = 0;
     processes[pid].flags.blocked = 1;
     processes[pid].flags.exited = 1;
     processes[pid].exit_value = exit_code;
     
+    
+    vfile_t **files = processes[pid].file_descriptors;
+    
+    
+    for(uint32_t i = 0; i < processes[pid].max_descriptors && files; i++){
+        if(files[i] == 0){
+            continue;
+        }
+        fclose(files[i]);
+    }
+    
+    if(files) kfree(files);
+    processes[pid].file_descriptors = 0;
+    processes[pid].max_descriptors = 0;
+    
+    active_processes--;
     // printf("Removing from queue\n");
     remove_process_queue(pid);
     // printf("Returning!\n");

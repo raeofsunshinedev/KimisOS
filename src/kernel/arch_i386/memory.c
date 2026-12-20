@@ -30,6 +30,22 @@ spinlock_t pm_lock;
 spinlock_t page_lock;
 spinlock_t heap_lock;
 
+uint8_t memory_locked(){
+    if(atomic_flag_test_and_set_explicit(&(pm_lock.lock), memory_order_relaxed)){
+        return 1;
+    }
+    atomic_flag_clear_explicit(&(pm_lock.lock), memory_order_relaxed);
+    if(atomic_flag_test_and_set_explicit(&(page_lock.lock), memory_order_relaxed)){
+        return 1;
+    }
+    atomic_flag_clear_explicit(&(page_lock.lock), memory_order_relaxed);
+    if(atomic_flag_test_and_set_explicit(&(heap_lock.lock), memory_order_relaxed)){
+        return 1;
+    }
+    atomic_flag_clear_explicit(&(heap_lock.lock), memory_order_relaxed);
+    return 0;
+}
+
 uint32_t pm_first_free = 0;
 
 inline uint8_t get_heap_index(uint32_t index){

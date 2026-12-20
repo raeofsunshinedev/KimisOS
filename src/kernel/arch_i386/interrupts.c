@@ -144,7 +144,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
     switch(regs->eax){
         case KOS_INT_EXIT:
             printf("Exiting with code: %x on pid %d\n", regs->ebx, get_current_pid());
-            kill(get_current_pid(), regs->ebx);
+            kill(get_current_pid(), regs->ebx & 0xff);
             // reset_tss_stack(regs);
             regs = schedule(0);
             break;
