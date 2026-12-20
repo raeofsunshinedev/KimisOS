@@ -224,12 +224,12 @@ int detect_repair_fs(FILE *file, fat_info *info){
     info->bpb = *(fat_bpb_t *)boot_sector;
     verbose && printf("\033[0;33mBytes per sector: %d\n", info->bpb.bytes_per_sector);
     verbose && printf("Sectors per cluster: %x\n", info->bpb.sectors_per_cluster);
-    info->bpb.bytes_per_sector += 512 * info->bpb.bytes_per_sector == 0;
-    info->bpb.sectors_per_cluster += 8 * info->bpb.sectors_per_cluster == 0;
+    if(info->bpb.bytes_per_sector == 0) info->bpb.bytes_per_sector = 512;
+    if(info->bpb.sectors_per_cluster == 0) info->bpb.sectors_per_cluster = 8;
     verbose && printf("Reserved sectors %d\n", info->bpb.reserved_sectors);
-    info->bpb.reserved_sectors += 32 * info->bpb.reserved_sectors == 0;
+    if(info->bpb.reserved_sectors == 0) info->bpb.reserved_sectors = 32;
     verbose && printf("Root directory cluster: %d\n", info->bpb.root_dir_cluster);
-    info->bpb.root_dir_cluster += 2 * info->bpb.root_dir_cluster == 0;
+    if(info->bpb.root_dir_cluster == 0) info->bpb.root_dir_cluster = 2;
     memcpy(boot_sector, &info->bpb, sizeof(fat_bpb_t));
     write_sector(file, 0, 1, boot_sector);
     
