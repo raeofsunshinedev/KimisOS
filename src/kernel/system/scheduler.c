@@ -132,9 +132,12 @@ uint32_t spawn_new_process(cpu_registers_t defaultregs, char **argv, uint32_t ar
     new_proc.flags.cpu_lvl = 1;
     new_proc.flags.priority = 0;
     new_proc.flags.system = processes[current_pid].flags.system;
-    //allocate space for DEFUALT_FD_MAX file descriptors
-    new_proc.file_descriptors = kmalloc((DEFAULT_FD_MAX * sizeof(void **) + 4095)/4096);
-    new_proc.max_descriptors = DEFAULT_FD_MAX;
+    //allocate space for DEFAULT_FD_MAX file descriptors and zero the table
+    new_proc.file_descriptors = kmalloc((DEFAULT_FD_MAX * sizeof(void *) + 4095)/4096);
+    if(new_proc.file_descriptors){
+        memclr((char *)new_proc.file_descriptors, DEFAULT_FD_MAX * sizeof(void *));
+        new_proc.max_descriptors = DEFAULT_FD_MAX;
+    }
     processes[i] = new_proc;
     add_process_queue_nolock(i);
     // asm("sti");
@@ -148,76 +151,72 @@ uintptr_t get_pid_pd(uint32_t pid){
 }
 
 int32_t duplicate_file_descriptor(uint32_t pid, int32_t src, int32_t dest){
-    if(src == -1){
-        mlog("KERNEL", "Scheduler: Error: Not implemented!\n", MLOG_PRINT);
-        mlog("KERNEL", "dupfd_not_implemented\n", MLOG_PRINT);
-    }
-    process_t *proc = &processes[pid];
-    
-    if(!proc) return -1;
-    
-    vfile_t **file_descriptors = (vfile_t **)proc->file_descriptors;
-    
-    if(!file_descriptors) return -1;
-    
-    if(dest > proc->max_descriptors){
+    if(pid >= PROCESS_COUNT || src < 0 || dest < 0){
         return -1;
     }
-    
-    file_descriptors[dest] = fopen(file_descriptors[src]->name);
+    volatile process_t *proc = &processes[pid];
+    vfile_t **file_descriptors = (vfile_t **)proc->file_descriptors;
+    if(!file_descriptors){
+        return -1;
+    }
+    if((uint32_t)src >= proc->max_descriptors || (uint32_t)dest >= proc->max_descriptors){
+        return -1;
+    }
+    vfile_t *src_file = file_descriptors[src];
+    if(!src_file){
+        return -1;
+    }
+    if(src == dest){
+        return dest;
+    }
+    if(file_descriptors[dest]){
+        fclose(file_descriptors[dest]);
+        file_descriptors[dest] = 0;
+    }
+    src_file->refcount++;
+    file_descriptors[dest] = src_file;
     return dest;
 }
 
 int32_t allocate_file_descriptor(uint32_t pid, vfile_t *file){
-    
-    process_t *proc = &processes[pid];
-    
-    if(!proc) return -1;
-    
+    if(pid >= PROCESS_COUNT || !file){
+        return -1;
+    }
+    volatile process_t *proc = &processes[pid];
     vfile_t **file_descriptors = (vfile_t **)proc->file_descriptors;
-    
-    if(!file_descriptors) return -1;
-    
+    if(!file_descriptors){
+        return -1;
+    }
     int32_t fd = -1;
-    
     for(uint32_t i = 0; i < proc->max_descriptors; i++){
         if(!file_descriptors[i]){
             file_descriptors[i] = file;
-            fd = i;
+            fd = (int32_t)i;
             break;
         }
     }
-    
     return fd;
 }
 
 int32_t close_file_descriptor(uint32_t pid, int32_t fd){
-    if(fd == -1) return -1;
-    
-    process_t *proc = &processes[pid];
-    
-    if(!proc){
+    if(pid >= PROCESS_COUNT || fd < 0){
         return -1;
     }
-    
-    vfile_t **file_descriptors = (vfile_t *)proc->file_descriptors;
-    
+    volatile process_t *proc = &processes[pid];
+    vfile_t **file_descriptors = (vfile_t **)proc->file_descriptors;
     if(!file_descriptors){
         return -1;
     }
-    
-    if(fd > proc->max_descriptors){
-        return -1;
-    }
-    
-    if(file_descriptors[fd] == 0){
-        //file descriptor is not open, return
+    if((uint32_t)fd >= proc->max_descriptors){
         return -1;
     }
     vfile_t *file = file_descriptors[fd];
+    if(!file){
+        return -1;
+    }
     fclose(file);
     file_descriptors[fd] = 0;
-    return -1;
+    return 0;
 }
 
 #define FORK_KSTACK_PAGES 2
@@ -288,8 +287,19 @@ void fork(cpu_registers_t *oldregs){
         return;
     }
 
+    void **parent_fds = processes[current_pid].file_descriptors;
+    uint32_t parent_max_fds = processes[current_pid].max_descriptors;
     void **child_fds = processes[retpid].file_descriptors;
     uint32_t child_max_fds = processes[retpid].max_descriptors;
+    if(child_fds && parent_fds){
+        uint32_t copy_count = parent_max_fds < child_max_fds ? parent_max_fds : child_max_fds;
+        for(uint32_t fd = 0; fd < copy_count; fd++){
+            child_fds[fd] = parent_fds[fd];
+            if(child_fds[fd]){
+                ((vfile_t *)child_fds[fd])->refcount++;
+            }
+        }
+    }
     processes[retpid] = processes[current_pid];
     processes[retpid].cpuregs = regs;
     processes[retpid].parent = current_pid;
@@ -607,7 +617,7 @@ uint32_t thread_start(void (*function)()){
     regs.ebp = regs.esp;
     memcpy((char *)&regs, (char*)regs.esp, sizeof(regs));
     uint32_t retpid = spawn_new_process(regs, 0, 0, (void *)0x10000);
-    if(retpid == 0 | retpid == -1){
+    if(retpid == 0 || retpid == -1){
         kfree((void *)stack_base);
         processes[retpid].esp0 = (void*)(stack_base + PAGE_SIZE_BYTES * 8) - 4;
     }
