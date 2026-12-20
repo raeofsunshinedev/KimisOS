@@ -259,6 +259,8 @@ int main(int argc, char **argv){
         printf("\n-h: Help");
         printf("\n-o: Specify output file\n");
         printf("-v: Verbose\n");
+        free(files);
+        return 0;
     }
     for(int i = 1; i < argc; i++){
         if(!strcmp(argv[i], "-l")){
@@ -269,11 +271,15 @@ int main(int argc, char **argv){
             i++;
             if(i >= argc){
                 printf("Error: No output file specified!\n");
+                free(files);
+                return 1;
             }
             verbose && printf("OF: %s\n", argv[i]);
             output_file = fopen(argv[i], "r+");
             if(!output_file){
                 printf("Error opening file");
+                free(files);
+                return 1;
             }
             continue;
         }
@@ -283,6 +289,10 @@ int main(int argc, char **argv){
         }
         files[filec++] = argv[i];
         verbose && printf("IF: %s\n", argv[i]);
+    }
+    if(!output_file){
+        free(files);
+        return 1;
     }
     detect_repair_fs(output_file, &info);
     // if(filec == 0){
