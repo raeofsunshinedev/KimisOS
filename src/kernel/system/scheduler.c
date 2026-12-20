@@ -171,7 +171,7 @@ int32_t allocate_file_descriptor(uint32_t pid, vfile_t *file){
     
     int32_t fd = -1;
     
-    for(uint32_t i = 0; i < proc->max_descriptors; i++){
+    for(uint32_t i = 1; i < proc->max_descriptors; i++){
         if(!file_descriptors[i]){
             file_descriptors[i] = file;
             fd = i;

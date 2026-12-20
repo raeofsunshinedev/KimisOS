@@ -3,6 +3,7 @@
 #include "../shared/kstdlib.h"
 #include "../shared/spinlock.h"
 #include "../drivers/cpuio.h"
+#include "../system/scheduler.h"
 #include "../shared/string.h"
 #define mmap_count 0x20000
 
@@ -90,6 +91,47 @@ uint32_t heap_init(uint32_t size_bytes){
     // heap_1 = get_heap_index(1);
     // printf("Test1: %x, %x\n", heap_0, heap_1);
     // printf("Test2: %x, %x\n", heap_index_to_address(0), heap_address_to_index(heap_index_to_address(2)));
+    return 0;
+}
+
+void *umalloc(uint32_t size_pgs, void *cproc){
+    process_t *proc = cproc;
+    
+    uint32_t i = 0x400000 >> 12; //4mb/4096 (start search at 1mb line)
+    if(proc->brk > i){
+        i = proc->brk;
+    }
+    while(i < (1 << 22)){
+        
+        // if(i + size_pgs * 0x1000 > 0xc0000000){
+        //     return 0;
+        // }
+        
+        uint8_t found = 1;
+        for(uint32_t j = 0; j < size_pgs; j++){
+            if(get_pflags((void *)((i + j) << 12))){
+                found = 0;
+                break;
+            }
+        }
+        if(!found){
+            i++;
+            continue;
+        }
+        for(uint32_t j = 0; j < size_pgs; j++){
+            uint32_t flags = PT_PRESENT  | (PT_LINK_L * (j != 0)) | (PT_LINK_N * (j < (size_pgs - 1)) | PT_USER | PT_USER_RW);
+            uint32_t physaddr = pm_alloc();
+            if(physaddr == 0){
+                kfree((void *)(i<<22));
+                return 0;
+            }
+            map((void *)((i + j) << 12), (void*)physaddr, flags);
+            // printf("Mapping %x\n", (i + j) << 12);
+        }
+        // asm("sti");
+        proc->brk = i << 12;
+        return (void*)(i << 12);
+    }
     return 0;
 }
 

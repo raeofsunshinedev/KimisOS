@@ -108,3 +108,5 @@ void mapdup_full(void *pd);
 //EXPECTS NEW PAGE DIRECTORY TO ALREADY BE MAPPED
 //DO NOT PASS PHYSICAL ADDRESS
 void map_in_pd(void *vaddr, void *paddr, uint32_t flags, void *pd);
+
+void *umalloc(uint32_t size_pgs, void *proc);

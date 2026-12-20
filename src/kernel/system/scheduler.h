@@ -51,6 +51,8 @@ int exec(char *filename, char **argv, uint32_t argc);
 void kill(uint32_t pid);
 void fork(cpu_registers_t *oldregs);
 
+volatile process_t *get_process(uint32_t pid);
+
 int32_t close_file_descriptor(uint32_t pid, int32_t fd);
 int32_t allocate_file_descriptor(uint32_t pid, vfile_t *file);
 int32_t duplicate_file_descriptor(uint32_t pid, int32_t src, int32_t dest);

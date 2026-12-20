@@ -147,19 +147,92 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             break;
         case KOS_INT_OPEN:
             if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
-                mlog("KERNEL", "Segmentation Fault\n", MLOG_ERR);
-                kill(get_current_pid());
-                regs = schedule(0);
+                regs->eax = -1;
                 break;
             }
-            regs->eax = allocate_file_descriptor(get_current_pid(), fopen((char *)regs->ebx));
+            
+            vfile_t *destfile = fopen((char *)regs->ebx);
+            if(!destfile){
+                regs->eax = 0;
+                break;
+            }
+            
+            regs->eax = allocate_file_descriptor(get_current_pid(), destfile);
             break;
         case KOS_INT_CLOSE:
-            regs->eax = -1;
+            regs->eax = 0;
             close_file_descriptor(get_current_pid(), regs->ebx);
+            break;
+        case KOS_INT_READ:
+            if(regs->ecx < 0x400000 || regs->ecx > 0xc0000000 || !get_paddr((void*)regs->ecx)){
+                regs->eax = 0;
+                break;
+            }
+            volatile process_t *cproc = get_process(get_current_pid());
+            
+            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors || regs->ebx == 0){
+                regs->eax = 0;
+                break;
+            }
+            destfile = cproc->file_descriptors[regs->ebx];
+            if(!destfile){
+                regs->eax = 0;
+                break;
+            }
+            regs->eax = fread(destfile, (void *)regs->ecx, regs->edx, regs->esi);
+            break;
+        case KOS_INT_WRITE:
+            if(regs->ecx < 0x400000 || regs->ecx > 0xc0000000 || !get_paddr((void*)regs->ecx)){
+                regs->eax = 0;
+                break;
+            }
+            cproc = get_process(get_current_pid());
+            
+            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors || regs->ebx == 0){
+                regs->eax = 0;
+                break;
+            }
+            destfile = cproc->file_descriptors[regs->ebx];
+            if(!destfile){
+                regs->eax = 0;
+                break;
+            }
+            regs->eax = fwrite(destfile, (void *)regs->ecx, regs->edx, regs->esi);
+            break;
+        case KOS_INT_CREATE:
+            if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
+                regs->eax = -1;
+                break;
+            }
+            fcreate((void *)regs->ebx, regs->ecx);
+            break;
+        case KOS_INT_REMOVE:
+            if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
+                regs->eax = -1;
+                break;
+            }
+            fdelete(0, (void*)regs->ebx);
             break;
         case KOS_INT_FORK:
             fork(regs);
+            break;
+        case KOS_INT_EXEC:
+            if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
+                regs->eax = -1;
+                break;
+            }
+            if(regs->ecx < 0x400000 || regs->ecx > 0xc0000000 || !get_paddr((void*)regs->ecx)){
+                regs->eax = -1;
+                break;
+            }
+            exec((void*)regs->ebx, (void*)regs->ecx, regs->edx);
+            break;
+        case KOS_INT_MMAP:
+            break;
+        case KOS_INT_MALLOC:
+            cproc = get_process(get_current_pid());
+            regs->eax = (uint32_t)umalloc((regs->ebx + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES, (void*)cproc);
+            // printf("Return: %x\n", regs->eax);
             break;
         case KOS_INT_DUP:
             regs->eax = duplicate_file_descriptor(get_current_pid(), regs->ebx, regs->ecx);

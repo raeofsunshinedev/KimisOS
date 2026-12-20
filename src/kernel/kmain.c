@@ -45,7 +45,8 @@ void sysinit(){
     // thread_start(testthread);
     
     vfile_t *initrc = fopen("/boot/initrc.conf");
-    mlog("RAE", "\033[1;32mDid you remember to migrate your modules to the new API?\033[0m\n", MLOG_PRINT);
+    printf("\033[1;31mHello, World, from my OS!\033[0m\n");
+    // mlog("RAE", "\033[1;32mDid you remember to migrate your modules to the new API?\033[0m\n", MLOG_PRINT);
     if(initrc){
         mlog("KERNEL", "Found initrc\n", MLOG_PRINT);
         initrc_read(initrc);

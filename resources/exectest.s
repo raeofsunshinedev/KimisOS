@@ -3,41 +3,39 @@ segment .text
 global _start
 
 _start:
-    mov eax, 7
-    int 0x80
-
-    push eax
-    mov edx, eax
-    .ext:
-    cmp eax, 2
-    jne end
-    mov ebx, string
-    mov byte [ebx + 13], 0x41
-    .tst:
     mov eax, 1
-    mov ebx, string
+    mov ebx, file
     int 0x80
-    mov eax, 0
-    ; mov ebx, edx
-    pop ebx
-    jmp $
+    mov ebx, eax
+    mov ecx, dat
+    mov edx, 0
+    mov esi, 20
+    mov eax, 3
+    int 0x80
     
+    mov ebx, dat
+    mov eax, 4
     int 0x80
-end:
-    mov eax, 1
-    mov ebx, string
-    int 0x80
-    pop ebx
     
-    mov eax, 7
+    mov eax, 10
+    mov ebx, 1000
     int 0x80
+    
+    mov [eax], 0x55aa
     
     mov ebx, eax
-    
     mov eax, 0
     int 0x80
+    
+    
     jmp $
 segment .data
+
 string: db "Hello, World! ", 0x0
+
+file: db "/sys/hellofat.txt", 0x0
+
+
 segment .bss
+dat: resb 4096
 resb 4096
