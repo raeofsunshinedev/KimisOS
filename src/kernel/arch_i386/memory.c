@@ -352,15 +352,18 @@ void map(void *vaddr, void *paddr, uint32_t flags){
     uint32_t uflags = flags & PT_USER | flags & PT_USER_RW;
     // printf("Mapping %x to %x with flags %x\n", vaddr, paddr, flags);
     if(!pd[pd_index]){
-        pd[pd_index] = pm_alloc() | 1;
+        uint32_t new_pt = pm_alloc();
+        if(!new_pt) return;
+        pd[pd_index] = new_pt | 1;
         // printf("allocating %x\n", pd[pd_index]);
-        asm volatile("invlpg (%0)" : : "b"(0xffc00000 + (pd_index * 0x400)) : "memory");
+        asm volatile("invlpg (%0)" : : "b"(0xffc00000 + (pd_index * 0x1000)) : "memory");
         uint32_t *pt = (uint32_t *)(0xffc00000 + (pd_index * 0x1000));
         for(uint32_t i = 0; i < 0x400; i++)pt[i] = 0;
     }
     
     if((uflags & pd[pd_index]) != uflags && (uint32_t) vaddr < 0xc0000000){
         pd[pd_index] |= uflags;
+        set_cr3(get_cr3());
     }
     
     uint32_t *pt = (uint32_t *)(0xffc00000 + (pd_index * 0x1000));
