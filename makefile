@@ -12,8 +12,11 @@ all: bootloader tools kernel shell
 	qemu-img resize -f raw image.bin 64M
 	tar --format=ustar -cf initrd.rd idm.elf ifsm.elf part_mgr.elf initrc.conf 
 # 	./diskwrite idm.elf ifsm.elf kernel.elf initrc.conf -o image.bin
-	./diskwrite initrd.rd kernel.elf -o image.bin
+# format disk with bootloader to contain valid FAT32 partition, as well as preserve the bootloader
+	./diskwrite -o image.bin
 	sudo mount image.bin mount
+	sudo cp initrd.rd mount/INITRD.RD
+	sudo cp kernel.elf mount/KERNEL.ELF
 	sudo cp resources/longfilenametest.txt mount/longfilenametest.txt
 	sudo cp bin/shell/exectest mount/exectest
 	sudo cp resources/hellofat.txt mount/hellofat.txt

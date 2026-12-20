@@ -649,8 +649,8 @@ read_file:
     call read_fat
     ; jmp $
     ; debug
-    cmp eax, 0xffffffff
-    je .exit_success
+    cmp eax, 0x0ffffff8
+    jae .exit_success
     
     ; jmp $
     mov esi, eax
@@ -958,8 +958,8 @@ k_info:
 initrd:
     .ptr dd 0
     .size dd 0
-kernel_file: db "kernel", 0x0, 0x0, "elf"
-initrd_file: db "initrd", 0x0, 0x0, "rd"
+kernel_file: db "KERNEL  ", "ELF"
+initrd_file: db "INITRD  ", "RD "
 ; disk_module_file: db "idm", 0, 0, 0, 0, 0, "elf"
 ; fs_module_file: db "ifsm", 0, 0, 0, 0, "elf"
 ; initrc_file: db "initrc", 0, 0, "conf"

@@ -269,21 +269,112 @@ uint32_t fat32_build_filename_long(uint32_t start_index, char *filename, fat_dir
     return index;
 }
 
-//could be cleaned up, but it works
-//don't ask about the magic numbers, or why some of the numbers are the way they are, they just are
+/*
+ * Converts an ASCII character to uppercase for case-insensitive FAT32 comparisons.
+ */
+static char fat32_to_upper(char c){
+    if(c >= 'a' && c <= 'z'){
+        return c - ('a' - 'A');
+    }
+    return c;
+}
+
+/*
+ * Compares two ASCII strings without case sensitivity.
+ * Returns 0 when equal, non-zero otherwise.
+ */
+static int fat32_stricmp(const char *a, const char *b){
+    while(*a && fat32_to_upper(*a) == fat32_to_upper(*b)){
+        a++;
+        b++;
+    }
+    return fat32_to_upper(*a) - fat32_to_upper(*b);
+}
+
+/*
+ * Returns 1 if c is allowed in an uppercase FAT32 8.3 short filename.
+ */
+static uint8_t fat32_is_valid_sfn_char(char c){
+    if((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')){
+        return 1;
+    }
+    const char *special = "$%'-_@~`!(){}^#&";
+    for(uint32_t i = 0; special[i]; i++){
+        if(c == special[i]){
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Validates that name fits strictly in uppercase FAT32 8.3 format and writes
+ * the 11-byte space-padded short name into out_sfn.
+ * Returns 1 on success, 0 if an LFN entry is required.
+ */
+static uint8_t fat32_try_build_sfn(const char *name, char out_sfn[11]){
+    for(uint32_t i = 0; i < 11; i++){
+        out_sfn[i] = ' ';
+    }
+    if(!name || name[0] == 0){
+        return 0;
+    }
+
+    uint32_t pos = 0;
+    uint32_t base_len = 0;
+    while(name[pos] && name[pos] != '.'){
+        if(base_len >= 8 || !fat32_is_valid_sfn_char(name[pos])){
+            return 0;
+        }
+        out_sfn[base_len++] = name[pos++];
+    }
+    if(base_len == 0){
+        return 0;
+    }
+
+    if(name[pos] == '.'){
+        pos++;
+        uint32_t ext_len = 0;
+        while(name[pos]){
+            if(ext_len >= 3 || !fat32_is_valid_sfn_char(name[pos])){
+                return 0;
+            }
+            out_sfn[8 + ext_len++] = name[pos++];
+        }
+        if(ext_len == 0){
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+/*
+ * Decodes an 11-byte FAT32 8.3 directory entry name into a null-terminated
+ * string, trimming trailing spaces and omitting the dot for empty extensions.
+ */
 void fat32_copy_short_filename(uint32_t index, char *filename, fat_dirent_t *dir_data){
-    uint32_t j = 0;
-    for(; j < 8; j++){
-        filename[j] = dir_data[index].name[j];
+    uint32_t base_len = 8;
+    while(base_len > 0 && (dir_data[index].name[base_len - 1] == ' ' || dir_data[index].name[base_len - 1] == 0)){
+        base_len--;
     }
-    while((filename[j] == ' ' || filename[j] == 0) && j > 0){
-        filename[j] = 0;
-        j--;
+
+    uint32_t out = 0;
+    for(uint32_t i = 0; i < base_len; i++){
+        filename[out++] = dir_data[index].name[i];
     }
-    filename[++j] = dir_data[index].name[8] ? '.' : 0;
-    for(int i = 8; i < 11; i++){
-        filename[j + i - 7] = dir_data[index].name[i];
+
+    uint32_t ext_len = 3;
+    while(ext_len > 0 && (dir_data[index].name[8 + ext_len - 1] == ' ' || dir_data[index].name[8 + ext_len - 1] == 0)){
+        ext_len--;
     }
+    if(ext_len > 0){
+        filename[out++] = '.';
+        for(uint32_t i = 0; i < ext_len; i++){
+            filename[out++] = dir_data[index].name[8 + i];
+        }
+    }
+    filename[out] = 0;
 }
 
 fat_dirent_t *fat32_search_dir(char *path, fat_dirent_t *dir_data, uint32_t *dirent_index){
@@ -553,32 +644,48 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
         }
         fat32_read(parent_dir, buffer, 0, cluster_count * cluster_size_bytes);
     }
-    //11 is the number of characters in the 8.3 filename format
-    
-    // uint32_t needs_lfn = 1;
-    // uint32_t ext_index = 0;
-    
-    
-    // for(uint32_t i = 0; i < 9 && i < filename_len; i++){
-    //     if(file_to_create[i] ==// '.'){
-    //         needs_lfn = 0;
-    //         ext_index = i;
-    //         break;
-    //     }
-    // }
-    // if((filename_len - (ext_index + 1)) > 3){
-    //     needs_lfn = 1;
-    // }
-    uint32_t total_dirents = lfn_count + 1; //account for the dirent
-    //if it doesn't need an LFN, then we can just use
-    //the single dirent with the short filename
     uint32_t dir_entry_count = (cluster_size_bytes * cluster_count) / sizeof(fat_dirent_t);
-    
+    char sfn_name[11];
+    uint8_t needs_lfn = !fat32_try_build_sfn(file_to_create, sfn_name);
+    for(uint32_t i = 0; i < dir_entry_count && buffer[i].name[0]; i++){
+        if((uint8_t)buffer[i].name[0] == 0xe5){
+            continue;
+        }
+        char existing_name[256] = {0};
+        if(buffer[i].flags == FAT32_LONG_FILE_NAME){
+            i = fat32_build_filename_long(i, existing_name, buffer);
+            if(i >= dir_entry_count || !buffer[i].name[0]){
+                break;
+            }
+        }
+        else{
+            fat32_copy_short_filename(i, existing_name, buffer);
+        }
+        if(!strcmp(file_to_create, existing_name)){
+            api(MODULE_API_PRINT, MODULE_NAME, "Failed to create file: %s already exists\n", file_to_create);
+            free(api, buffer);
+            free(api, trunc_path);
+            return 0;
+        }
+        if(!fat32_stricmp(file_to_create, existing_name)){
+            // Same name with different case: preserve it via an LFN entry.
+            needs_lfn = 1;
+        }
+    }
+
+    if(!needs_lfn){
+        lfn_count = 0;
+    }
+    uint32_t total_dirents = lfn_count + 1; //account for the dirent
+    api(MODULE_API_PRINT, MODULE_NAME, "Total dirents required: %d (needs_lfn: %d)\n", total_dirents, needs_lfn);
+
     uint32_t found = 0;
     uint32_t free_index = (uint32_t)-1;
-    char short_filename[20];
+    char short_filename[11];
+    for(uint32_t i = 0; i < 11; i++){
+        short_filename[i] = ' ';
+    }
     uint32_t short_filename_matches = 0;
-    memcpy(file_to_create, short_filename, 6);
     for(uint32_t i = 0; i < dir_entry_count; i++){
         found = 1;
         for(uint32_t j = 0; j < total_dirents; j++){
@@ -634,33 +741,50 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
     
     api(MODULE_API_PRINT, MODULE_NAME, "Found free dirent at %x, needed %d consecutive\n", free_index, total_dirents);
     
-    fat_dirent_t *dirents_to_write = malloc(api, (total_dirents + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES);
+    fat_dirent_t *dirents_to_write = malloc(api, (total_dirents * sizeof(fat_dirent_t) + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES);
     uint32_t name_pos = 0;
-    
-    short_filename[0] = file_to_create[0];
-    short_filename[1] = '~';
-    //cannot fit in 6 digits, cannot make sfn
-    //(why are there 100,000 files with the same sfn in the same directory???)
-    if(short_filename_matches > 999999){
-        free(api, buffer);
-        free(api, trunc_path);
-        free(api, dirents_to_write);
-        return 0;
+
+    if(needs_lfn){
+        short_filename[0] = file_to_create[0];
+        short_filename[1] = '~';
+        //cannot fit in 6 digits, cannot make sfn
+        //(why are there 100,000 files with the same sfn in the same directory???)
+        if(short_filename_matches > 999999){
+            free(api, buffer);
+            free(api, trunc_path);
+            free(api, dirents_to_write);
+            return 0;
+        }
+        char num_buf[12] = {0};
+        itoa(short_filename_matches, num_buf, 10);
+        uint32_t num_len = strlen(num_buf);
+        if(num_len > 6){
+            num_len = 6;
+        }
+        memcpy(num_buf, short_filename + 2, num_len);
+
+        uint32_t ext_index = 0;
+        while(ext_index < filename_len && file_to_create[ext_index] != '.'){
+            ext_index++;
+        }
+        if(ext_index < filename_len){
+            ext_index++;
+            for(uint32_t k = 0; k < 3 && file_to_create[ext_index + k]; k++){
+                short_filename[8 + k] = file_to_create[ext_index + k];
+            }
+        }
     }
-    itoa(short_filename_matches, short_filename + 2, 10);
-    
-    
-    uint32_t ext_index = 0;
-    while(ext_index < filename_len && file_to_create[ext_index++] != '.');
-    
-    memcpy(file_to_create + ext_index, short_filename+8, 3);
-    uint32_t checksum = lfn_checksum(short_filename);
+    else{
+        memcpy(sfn_name, short_filename, 11);
+    }
+    uint32_t checksum = lfn_checksum((const uint8_t *)short_filename);
     
     for(int i = 0; i < total_dirents; i++){
         if(i == total_dirents - 1){
             //the *real* dirent
             fat_dirent_t *dirent = &dirents_to_write[i];
-            
+            *dirent = (fat_dirent_t){0};
+
             memcpy(short_filename, dirent->name, 11);
             
             dirent->flags = flags & 0x2f;
