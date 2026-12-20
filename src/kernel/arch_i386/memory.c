@@ -129,7 +129,7 @@ void *umalloc(uint32_t size_pgs, void *cproc){
             // printf("Mapping %x\n", (i + j) << 12);
         }
         // asm("sti");
-        proc->brk = i << 12;
+        proc->brk = i;
         return (void*)(i << 12);
     }
     return 0;
