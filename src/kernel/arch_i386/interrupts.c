@@ -85,15 +85,16 @@ cpu_registers_t *_irq_handler(cpu_registers_t *regs){
     uint32_t int_no = regs->int_no;
     if(int_no == 0x80){
         regs = syscall(regs);
+        regs = schedule(regs);
     }
     else if(interrupt_handlers[int_no - 32])
     {
         // printf("found one for an int");
         regs = interrupt_handlers[int_no - 32](regs);
         
-        if(int_no > 32 && interrupt_handlers[0]){
-            regs = interrupt_handlers[0](regs);
-        }
+        // if(int_no > 32 && interrupt_handlers[0]){
+            // regs = interrupt_handlers[0](regs);
+        // }
         // printf("returned;")
         // printf("eip: %x", regs->eip);
     }
