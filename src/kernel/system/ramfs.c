@@ -27,7 +27,7 @@ void ramfs_init(){
 }
 
 vfile_t *search_dir(char *subname, vfile_t *directory){
-    if(!directory) return 0;
+    if(!directory || !(directory->flags & FS_FILE_IS_DIR)) return 0;
     vfile_t **children = (vfile_t **)directory->private;
     if(!children){
         return 0;

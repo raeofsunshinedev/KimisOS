@@ -183,7 +183,9 @@ void fat32_set_next_cluster(uint32_t index, uint32_t value, uint32_t mount_index
     }
     fat32_mounts[mount_index].flags.cache_dirty = 1;
     fat32_mounts[mount_index].fat_cache[index - min_fat_index] = value;
-    fat32_mounts[mount_index].fat_search_start = index;
+    if(value == 0 && index >= 2 && index < fat32_mounts[mount_index].fat_search_start){
+        fat32_mounts[mount_index].fat_search_start = index;
+    }
 }
 
 uint32_t fat32_get_next_cluster(uint32_t index, uint32_t mount_index){
@@ -199,15 +201,20 @@ uint32_t fat32_get_next_cluster(uint32_t index, uint32_t mount_index){
 
 uint32_t fat32_get_free_cluster(uint32_t mount_index){
     fat_mount_t *mount = &fat32_mounts[mount_index];
-    uint32_t search_start = mount->fat_search_start;
     uint32_t sector_count = mount->bpb->sector_count - mount->bpb->reserved_sectors - (mount->bpb->fat_count * mount->bpb->sectors_per_fat);
     uint32_t entry_count = sector_count / mount->bpb->sectors_per_cluster;
-    // api(MODULE_API_PRINT, MODULE_NAME, "Sector count: %x | Entry count: %x | Reserved sectors: %x| Total sectors: %x", sector_count, entry_count, mount->bpb->reserved_sectors, mount->bpb->sector_count);
-    for(uint32_t i = search_start; i < entry_count; i++){
-        if(!fat32_get_next_cluster(i, mount_index)){
-            mount->fat_search_start = i;
-            // api(MODULE_API_PRINT, MODULE_NAME, "Found a free cluster at %d: %x", i, fat32_get_next_cluster(i, mount_index));
-            return i;
+    if(entry_count == 0){
+        return 0;
+    }
+    uint32_t search_start = mount->fat_search_start;
+    if(search_start < 2 || search_start >= entry_count + 2){
+        search_start = 2;
+    }
+    for(uint32_t i = 0; i < entry_count; i++){
+        uint32_t cluster = 2 + ((search_start - 2 + i) % entry_count);
+        if(!fat32_get_next_cluster(cluster, mount_index)){
+            mount->fat_search_start = cluster;
+            return cluster;
         }
     }
     return 0;
@@ -1410,11 +1417,15 @@ uint32_t fat32_mount(vfile_t *dev_file, char *destination, uint32_t offset){
     
     if(fat32_check_fsinfo(fsinfo)){
         mount->fat_search_start = fsinfo->first_free_cluster;
+        
         mount->last_free_cluster_count = fsinfo->last_free_cluster_count;
     }
-    // if(mount->last_free_cluster_count == 0xFFFFFFFF){
-    //     //recompute
-    // }
+    
+    uint32_t data_sectors = bpb->sector_count - (bpb->reserved_sectors + bpb->fat_count * bpb->sectors_per_fat);
+    uint32_t data_clusters = data_sectors / bpb->sectors_per_cluster;
+    if(mount->fat_search_start < 2 || mount->fat_search_start >= data_clusters + 2){
+        mount->fat_search_start = 2;
+    }
     
     vfile_t *mountfile = fcreate(api, destination, FS_FILE_MOUNT);
     
@@ -1442,6 +1453,16 @@ uint32_t fat32_mount(vfile_t *dev_file, char *destination, uint32_t offset){
     mountfile->private = root_dir;
     
     fat_mutex_init(&(mount->mutex));
+    
+    if(mount->last_free_cluster_count == 0xFFFFFFFF){
+        uint32_t total_free_clusters = 0;
+        for (uint32_t i = 2; i < data_clusters + 2; i++){
+            if(!fat32_get_next_cluster(i, index)){
+                total_free_clusters++;
+            }
+        }
+        mount->last_free_cluster_count = total_free_clusters;
+    }
     
     free(api, fsinfo);
     
