@@ -688,7 +688,7 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
         }
     }
     else{
-        while(cluster < FAT32_EOC){
+        while(cluster < FAT32_EOC_MIN){
             cluster_count++;
             last_cluster = cluster;
             cluster = fat32_get_next_cluster(cluster, parent->id);
