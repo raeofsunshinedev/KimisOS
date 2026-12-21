@@ -673,7 +673,7 @@ read_fat:
     ;esi: index
     ;return reg: eax
     push esi
-    shr esi, 12
+    shr esi, 10
     cmp esi, [loaded_fat_block]
     mov eax, [loaded_fat_block]
     
