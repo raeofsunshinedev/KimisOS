@@ -1197,36 +1197,68 @@ int fat32_delete(vfile_t *file, char *child){
     return result;
 }
 
+/*
+ * Writes updated size, starting cluster, and flags for an open file back to
+ * its parent directory entry on disk.
+ * Returns 0 on success, -1 on error.
+ */
 int dirent_writeback(vfile_t *file){
+    if(!file || !file->private){
+        return -1;
+    }
     fat_open_file_t *open_file = file->private;
+    if(open_file->mount_index >= MAX_MOUNT_COUNT){
+        return -1;
+    }
     fat_mount_t *mount = &fat32_mounts[open_file->mount_index];
-    uint32_t cluster_size_bytes = (mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster);
+    if(!mount->bpb || !mount->mount_src){
+        return -1;
+    }
+    uint32_t cluster_size_bytes = (uint32_t)mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster;
+    if(cluster_size_bytes < sizeof(fat_dirent_t)){
+        return -1;
+    }
 
-    size_t dirents_per_cluster = cluster_size_bytes/sizeof(fat_dirent_t);
+    size_t dirents_per_cluster = cluster_size_bytes / sizeof(fat_dirent_t);
     uint32_t dirent_index = open_file->dirent_offset;
-    
+    uint32_t target_cluster_step = dirent_index / dirents_per_cluster;
+
     uint32_t cluster = open_file->dirent_cluster;
-    for(uint32_t i = 0; i < dirent_index/dirents_per_cluster; i++){
-        if(cluster >= FAT32_EOC && i < (dirent_index/dirents_per_cluster - 1)){
+    if(cluster == 0){
+        // Root directory has no parent directory entry to write back.
+        return 0;
+    }
+    if(cluster < 2 || cluster >= FAT32_EOC_MIN){
+        puts(api, MODULE_NAME, "Error: Invalid starting cluster for dirent writeback\n");
+        return -1;
+    }
+    for(uint32_t i = 0; i < target_cluster_step; i++){
+        cluster = fat32_get_next_cluster(cluster, open_file->mount_index);
+        if(cluster < 2 || cluster >= FAT32_EOC_MIN){
             puts(api, MODULE_NAME, "Error: Reached end of cluster chain before reaching dirent's cluster\n");
-            api(MODULE_API_PRINT, MODULE_NAME, "Cluster Index: %x, Dirent Index: %x, #%d in chain\n", dirent_index/dirents_per_cluster, dirent_index, i);
+            api(MODULE_API_PRINT, MODULE_NAME, "Cluster Index: %x, Dirent Index: %x, #%d in chain\n", target_cluster_step, dirent_index, i);
             puts(api, MODULE_NAME, "Data is malformed, Or memory corruption has occured (or there's a bug in the code). Please report this bug at https://github.com/raeofsunshinedev/kimisos \n");
             return -1;
         }
-        cluster = fat32_get_next_cluster(cluster, open_file->mount_index);
     }
-    fat_dirent_t *dir = malloc(api, 1);
-    uint64_t cluster_offset_bytes = ((cluster - 2) * cluster_size_bytes) + mount->data_start_sector * mount->bpb->bytes_per_sector;
-    fread(api, mount->mount_src, dir, cluster_offset_bytes, PAGE_SIZE_BYTES);
+
+    uint32_t dir_pages = (cluster_size_bytes + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES;
+    fat_dirent_t *dir = malloc(api, dir_pages);
+    if(!dir){
+        return -1;
+    }
+    uint64_t cluster_offset_bytes = ((uint64_t)(cluster - 2) * cluster_size_bytes) + ((uint64_t)mount->data_start_sector * mount->bpb->bytes_per_sector);
+    fread(api, mount->mount_src, (char *)dir, cluster_offset_bytes, cluster_size_bytes);
     uint32_t index_adj = dirent_index % dirents_per_cluster;
-    
+
     dir[index_adj].size = open_file->size_bytes;
     dir[index_adj].cluster_high = (open_file->first_cluster >> 16);
     dir[index_adj].cluster_low = (open_file->first_cluster & 0xffff);
     dir[index_adj].flags = open_file->file_flags;
     //TODO: Put creation time in here (eventually)
-    fwrite(api, mount->mount_src, dir, cluster_offset_bytes, PAGE_SIZE_BYTES);
-    
+    fwrite(api, mount->mount_src, (char *)dir, cluster_offset_bytes, cluster_size_bytes);
+    free(api, dir);
+    return 0;
 }
 
 int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
@@ -1336,7 +1368,9 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
     if((offset + count) > open_file_cache[file->offset]->size_bytes){
         open_file_cache[file->offset]->size_bytes = offset + count;
     }
-    dirent_writeback(file);
+    if(dirent_writeback(file) < 0){
+        return -1;
+    }
     return count;
 }
 

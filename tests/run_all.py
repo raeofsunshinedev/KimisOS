@@ -13,6 +13,7 @@ TESTS = [
     ("Issue #90 (load_elf_dynamic + module_start NULL)", "test_issue_90_elf_reloc.py"),
     ("Issue #100 (exec safety & PD isolation)", "test_issue_100_exec.py"),
     ("FAT sleeping mutex (blocking & handoff)", "test_fat_mutex.py"),
+    ("Issue #128 & FAT32 driver behavior", "test_fat32.py"),
 ]
 
 
