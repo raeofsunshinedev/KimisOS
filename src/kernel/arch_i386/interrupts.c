@@ -90,8 +90,11 @@ cpu_registers_t *_irq_handler(cpu_registers_t *regs){
     else if(interrupt_handlers[int_no - 32])
     {
         // printf("found one for an int");
+        if(int_no - 32 > 0){
+            asm("sti");
+        }
         regs = interrupt_handlers[int_no - 32](regs);
-        
+        asm("cli");
         // if(int_no > 32 && interrupt_handlers[0]){
             // regs = interrupt_handlers[0](regs);
         // }
