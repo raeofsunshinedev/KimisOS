@@ -1365,6 +1365,11 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
         }
         i++;
     }
+    
+    if(open_file->dirent_cluster == 0){
+        return count;
+    }
+    
     if((offset + count) > open_file_cache[file->offset]->size_bytes){
         open_file_cache[file->offset]->size_bytes = offset + count;
     }
