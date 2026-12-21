@@ -1241,17 +1241,17 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
             fat32_set_next_cluster(new_cluster, FAT32_EOC, open_file->mount_index);
             fat_mutex_unlock(&(mount->mutex));
             //write zeros to the newly allocated cluster;
-            uint32_t *cleared = malloc(api, 1);
+            uint32_t *cleared = malloc(api, (cluster_size_bytes + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES);
             if(!cleared){
                 return 0;
             }
-            for(uint32_t j = 0; j < PAGE_SIZE_BYTES / sizeof(uint32_t); j++){
+            for(uint32_t j = 0; j < cluster_size_bytes / sizeof(uint32_t); j++){
                 cleared[j] = 0;
             }
-            free(api, cleared);
             uint64_t cluster_offset_bytes = ((new_cluster - 2) * cluster_size_bytes);
             uint64_t write_offset = cluster_offset_bytes + mount->data_start_sector * mount->bpb->bytes_per_sector;
-            fwrite(api, mount->mount_src, (char *)cleared, write_offset, PAGE_SIZE_BYTES);
+            fwrite(api, mount->mount_src, (char *)cleared, write_offset, cluster_size_bytes);
+            free(api, cleared);
             current_cluster = new_cluster;
         }
     }
