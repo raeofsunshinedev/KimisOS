@@ -720,17 +720,23 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
     
     if(!found ||(free_index + total_dirents) > dir_entry_count){
         uint32_t new_cluster = fat32_get_free_cluster(parent->id);
-        fat32_set_next_cluster(new_cluster, FAT32_EOC, parent->id);
         if(!new_cluster){
             free(api, buffer);
             free(api, trunc_path);
             return 0;
         }
+        fat32_set_next_cluster(new_cluster, FAT32_EOC, parent->id);
         fat32_set_next_cluster(last_cluster, new_cluster, parent->id);
         void *old_buffer = buffer;
         buffer = malloc(api, ((cluster_count + 1) * cluster_size_bytes + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES);
-        memcpy(old_buffer, buffer, cluster_count++ * cluster_size_bytes);
-        memclr(buffer + cluster_size_bytes * cluster_count, cluster_size_bytes);
+        if(!buffer){
+            free(api, old_buffer);
+            free(api, trunc_path);
+            return 0;
+        }
+        memcpy(old_buffer, buffer, cluster_count * cluster_size_bytes);
+        memclr((char *)buffer + cluster_count * cluster_size_bytes, cluster_size_bytes);
+        cluster_count++;
         if(!found){
             free_index = dir_entry_count;
         }
