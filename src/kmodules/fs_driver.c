@@ -43,7 +43,7 @@ uint32_t fat32_cache_open(fat_open_file_t *file){
     }
     //failed to add to list, realloc and try again.
     uint32_t used_pages = (open_file_cache_size * sizeof(fat_open_file_t *) + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES;
-    uint32_t new_pages = used_pages;
+    uint32_t new_pages = used_pages + 4;
     // api(MODULE_API_PRINT, MODULE_NAME, "Failed to add to list: Need pages: %d | Used pages: %d\n", new_pages, used_pages);
     fat_open_file_t **new_cache = malloc(api, new_pages);
     if(!new_cache){
@@ -52,13 +52,13 @@ uint32_t fat32_cache_open(fat_open_file_t *file){
     for(uint32_t i = 0; i < new_pages * PAGE_SIZE_BYTES / sizeof(uint32_t); i++){
         new_cache[i] = 0;
     }
-    open_file_cache_size = (new_pages * PAGE_SIZE_BYTES)/sizeof(fat_open_file_t **);
     
     // api(MODULE_API_PRINT, MODULE_NAME, "New cache size: %x\n", open_file_cache_size);
     if(open_file_cache){
         memcpy(open_file_cache, new_cache, open_file_cache_size * sizeof(fat_open_file_t **));
         free(api, open_file_cache);
     }
+    open_file_cache_size = (new_pages * PAGE_SIZE_BYTES)/sizeof(fat_open_file_t **);
     open_file_cache = new_cache;
     
     return fat32_cache_open(file);
@@ -542,7 +542,16 @@ vfile_t *fat32_open(char *path, vfile_t *parent){
     to_return->flags = translate_fat32_flags_to_vfile(file->file_flags);
     to_return->id = file->mount_index;
     //cache entry
-    to_return->offset = fat32_cache_open(file);
+    
+    uint32_t cache_index = fat32_cache_open(file);
+    
+    if(cache_index == -1){
+        free(api, to_return);
+        free(api, file);
+        return 0;
+    }
+    to_return->offset = cache_index;
+    
     to_return->private = file;
     to_return->block_size_bytes = 0;
     to_return->refcount = 1;
