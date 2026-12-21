@@ -109,25 +109,41 @@ char *get_filename(char *path){
     return filename;
 }
 
-int ramfs_resize(vfile_t *file, uint32_t new_size_bytes){
+uint32_t ramfs_resize(vfile_t *file, uint64_t new_size_bytes){
     if(new_size_bytes == file->size) return new_size_bytes;
+    
+    if(new_size_bytes > 0xfffff000ULL){
+        //first off, why so big? Who needs a 4GiB temp file living entirely in memory?
+        //secondly, this'll overflow the page count.
+        //Will get fully fixed when porting to 64 bit.
+        return 0;
+    }
+    
     uint32_t new_size_pages = (new_size_bytes + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES;
     uint32_t old_size_pages = (file->size + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES;
     do{
         if(old_size_pages == new_size_pages){
             break;
         }
+        
+        if(new_size_bytes == 0 && file->private){
+            kfree(file->private);
+            file->private = 0;
+            break;
+        }
+        
         void *new_ptr = kmalloc(new_size_pages);
         if(!new_ptr){
             mlog(MODULE_NAME, "Failed to allocate memory for virtual file!\n", MLOG_PRINT);
             return 0;
         }
         if(file->private){
-            memcpy((uint32_t *)file->private, (uint32_t*)new_ptr, new_size_bytes < old_size_pages ? new_size_bytes : file->size);
+            memcpy((uint32_t *)file->private, (uint32_t*)new_ptr, new_size_bytes < file->size ? new_size_bytes : file->size);
             kfree(file->private);
         }
         file->private = new_ptr;
     }while(0);
+    
     file->size = new_size_bytes;
     return new_size_bytes;
 }
