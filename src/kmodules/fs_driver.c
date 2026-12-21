@@ -703,7 +703,7 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
             if(buffer[i+j].name[0] == 0){
                 break;
             }
-            if(buffer[i+j].name[0] != 0xe5){
+            if((uint8_t)buffer[i+j].name[0] != 0xe5){
                 found = 0;
                 i += j;
                 break;
@@ -1375,12 +1375,30 @@ uint32_t fat32_mount(vfile_t *dev_file, char *destination, uint32_t offset){
     }
     
     char *bpb_buffer = malloc(api, 1);
+    if(!bpb_buffer){
+        return -1;
+    }
+    memclr(bpb_buffer, 512);
     fread(api, dev_file, bpb_buffer, offset, 512);
     
     fat32_bpb_t *bpb = bpb_buffer;
     
     // api(MODULE_API_PRINT, MODULE_NAME, "Sizeof struct: %d, sig: %x, boot sig: %x\n", sizeof(fat32_bpb_t), bpb->signature, bpb->bootable_sig);
-    if(!fat32_check_valid(bpb) && (bpb->sectors_small > 0)){
+    // Reject non-FAT, FAT12/FAT16, or malformed BPBs before dividing by BPB fields.
+    if(!fat32_check_valid(bpb) ||
+       bpb->bootable_sig != 0xAA55 ||
+       bpb->sectors_small > 0 ||
+       bpb->sectors_per_fat_16 != 0 ||
+       bpb->root_dir_entries != 0 ||
+       bpb->bytes_per_sector < 512 ||
+       bpb->bytes_per_sector > 4096 ||
+       (bpb->bytes_per_sector & (bpb->bytes_per_sector - 1)) != 0 ||
+       bpb->sectors_per_cluster == 0 ||
+       (bpb->sectors_per_cluster & (bpb->sectors_per_cluster - 1)) != 0 ||
+       bpb->reserved_sectors == 0 ||
+       bpb->fat_count == 0 ||
+       bpb->sectors_per_fat == 0 ||
+       (uint64_t)bpb->sector_count < (uint64_t)bpb->reserved_sectors + (uint64_t)bpb->fat_count * (uint64_t)bpb->sectors_per_fat + (uint64_t)bpb->sectors_per_cluster){
         api(MODULE_API_PRINT, MODULE_NAME, "Error: No valid BPB\n");
         free(api, bpb_buffer);
         return -1;
