@@ -42,18 +42,23 @@ uint32_t fat32_cache_open(fat_open_file_t *file){
         return i;
     }
     //failed to add to list, realloc and try again.
-    uint32_t used_pages = (open_file_cache_size + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES;
-    uint32_t new_pages = used_pages + 4;
+    uint32_t used_pages = (open_file_cache_size * sizeof(fat_open_file_t *) + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES;
+    uint32_t new_pages = used_pages;
     // api(MODULE_API_PRINT, MODULE_NAME, "Failed to add to list: Need pages: %d | Used pages: %d\n", new_pages, used_pages);
     fat_open_file_t **new_cache = malloc(api, new_pages);
-    for(uint32_t i = 0; i < new_pages * PAGE_SIZE_BYTES / sizeof(uint32_t); i++){
-        new_cache = 0;
+    if(!new_cache){
+        return -1;
     }
-    memcpy(open_file_cache, new_cache, open_file_cache_size * sizeof(fat_open_file_t **));
+    for(uint32_t i = 0; i < new_pages * PAGE_SIZE_BYTES / sizeof(uint32_t); i++){
+        new_cache[i] = 0;
+    }
     open_file_cache_size = (new_pages * PAGE_SIZE_BYTES)/sizeof(fat_open_file_t **);
     
     // api(MODULE_API_PRINT, MODULE_NAME, "New cache size: %x\n", open_file_cache_size);
-    free(api, open_file_cache);
+    if(open_file_cache){
+        memcpy(open_file_cache, new_cache, open_file_cache_size * sizeof(fat_open_file_t **));
+        free(api, open_file_cache);
+    }
     open_file_cache = new_cache;
     
     return fat32_cache_open(file);
