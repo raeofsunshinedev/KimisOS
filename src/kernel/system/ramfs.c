@@ -50,7 +50,11 @@ vfile_t *resolve_path(char *pathname, vfile_t *start, uint32_t get_last_child){
     }
     char *path = kmalloc(1);
     strcpy(pathname, path);
-    if(pathname[0] == '/') path++;
+    char *current_path = pathname;
+    if(pathname[0] == '/'){
+        path++;
+        current_path++;
+    }
     char **path_tokens = kmalloc(1);
     uint32_t pathname_entries = 0;
     char *pathtok = path;
@@ -71,7 +75,6 @@ vfile_t *resolve_path(char *pathname, vfile_t *start, uint32_t get_last_child){
     
     // vfile_t **buffer = (vfile_t **)start->private;
     vfile_t *entry = start;
-    char *current_path = pathname;
     for(int i = 0; i < pathname_entries; i++){
         entry = search_dir(path_tokens[i], entry);
         current_path += strlen(path_tokens[i]);
@@ -82,6 +85,12 @@ vfile_t *resolve_path(char *pathname, vfile_t *start, uint32_t get_last_child){
         if(entry->flags & FS_FILE_MOUNT){
             if(!get_last_child){
                 entry = 0;
+                break;
+            }
+            if(!entry->fileops || !entry->fileops->rfopen){
+                if(i != pathname_entries - 1 || current_path[0] != 0){
+                    entry = 0;
+                }
                 break;
             }
             entry = entry->fileops->rfopen(current_path, entry);
