@@ -147,11 +147,22 @@ inline uint8_t is_interrupt(KOS_MAPI_FP api){
     return api(MODULE_API_IS_INTERRUPT);
 }
 
-inline uint32_t udiv64(uint64_t dividend, uint32_t divisor){
-    uint32_t quotient;
-    uint32_t remainder;
+/*
+ * Divides a 64-bit unsigned dividend by a 32-bit unsigned divisor without
+ * triggering x86 divl overflow (#DE) when the quotient exceeds 32 bits.
+ * Returns 0 if divisor is 0.
+ */
+static inline uint64_t udiv64(uint64_t dividend, uint32_t divisor){
+    if(divisor == 0){
+        return 0;
+    }
     uint32_t high = (uint32_t)(dividend >> 32);
     uint32_t low = (uint32_t)dividend;
-    asm volatile ("divl %2\n" : "=d"(remainder), "=a"(quotient) : "r"(divisor), "0"(high), "1"(low));
-    return quotient;
+    uint32_t q_high = high / divisor;
+    uint32_t rem_high = high % divisor;
+    uint32_t q_low;
+    uint32_t rem_low;
+    // rem_high < divisor guarantees the 64-by-32 divl cannot overflow.
+    asm volatile ("divl %2\n" : "=d"(rem_low), "=a"(q_low) : "r"(divisor), "0"(rem_high), "1"(low));
+    return ((uint64_t)q_high << 32) | q_low;
 }
