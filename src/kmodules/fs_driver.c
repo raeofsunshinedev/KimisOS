@@ -254,30 +254,37 @@ uint32_t fat32_read_dirent(fat_dirent_t *dirent, char *buffer, uint32_t mount_in
 
 uint32_t fat32_build_filename_long(uint32_t start_index, char *filename, fat_dirent_t *dir_data){
     const uint32_t LFN_ENTRY_CHAR_COUNT = 13;
+    const uint32_t LFN_MAX_ENTRY_NO = 19;
     if(!dir_data || !filename || dir_data[start_index].flags != FAT32_LONG_FILE_NAME){
         return start_index;
     }
     uint32_t index = start_index;
     while(dir_data[index].flags == FAT32_LONG_FILE_NAME && dir_data[index].name[0] && (uint8_t)dir_data[index].name[0] != 0xe5){
         fat_lfn_t *lfn_ent = (fat_lfn_t *)&(dir_data[index]);
-        uint32_t filename_index_start = ((lfn_ent->entry_no & 0x3f) - 1) * LFN_ENTRY_CHAR_COUNT; //Strip `last entry` flag and zero index
+        uint32_t seq = lfn_ent->entry_no & 0x3fu; //Strip `last entry` flag
+        if(seq == 0 || seq > LFN_MAX_ENTRY_NO){
+            index++;
+            continue;
+        }
+        uint32_t filename_index_start = (seq - 1u) * LFN_ENTRY_CHAR_COUNT;
         
         uint32_t i = 0;
         uint32_t j = 0;
         for(j = 0; j < sizeof(lfn_ent->name0)/sizeof(uint16_t); i++, j++){
             if(lfn_ent->name0[j] == 0xffff || lfn_ent->name0[j] == 0x0000) break;
-            filename[i + filename_index_start] = lfn_ent->name0[j];
+            if(i + filename_index_start < 255u) filename[i + filename_index_start] = lfn_ent->name0[j];
         }
         for(j = 0; j < sizeof(lfn_ent->name1)/sizeof(uint16_t); i++, j++){
             if(lfn_ent->name1[j] == 0xffff || lfn_ent->name1[j] == 0x0000) break;
-            filename[i + filename_index_start] = lfn_ent->name1[j];
+            if(i + filename_index_start < 255u) filename[i + filename_index_start] = lfn_ent->name1[j];
         }
         for(j = 0; j < sizeof(lfn_ent->name2)/sizeof(uint16_t); i++, j++){
             if(lfn_ent->name2[j] == 0xffff || lfn_ent->name2[j] == 0x0000) break;
-            filename[i + filename_index_start] = lfn_ent->name2[j];
+            if(i + filename_index_start < 255u) filename[i + filename_index_start] = lfn_ent->name2[j];
         }
         index++;
     }
+    filename[255] = 0;
     return index;
 }
 
@@ -391,11 +398,22 @@ void fat32_copy_short_filename(uint32_t index, char *filename, fat_dirent_t *dir
 
 fat_dirent_t *fat32_search_dir(char *path, fat_dirent_t *dir_data, uint32_t *dirent_index){
     uint32_t i = 0;
-    const int DIR_ENT_MAX = 65536;
-    while(dir_data[i].name[0] && i < DIR_ENT_MAX){
+    const uint32_t DIR_ENT_MAX = 65536;
+    while(i < DIR_ENT_MAX && dir_data[i].name[0]){
+        if((uint8_t)dir_data[i].name[0] == 0xe5){
+            i++;
+            continue;
+        }
         char filename[256] = {0};
         if(dir_data[i].flags == FAT32_LONG_FILE_NAME){
             i = fat32_build_filename_long(i, filename, dir_data);
+            if(i >= DIR_ENT_MAX || !dir_data[i].name[0]){
+                break;
+            }
+            if((uint8_t)dir_data[i].name[0] == 0xe5){
+                i++;
+                continue;
+            }
         }
         else{
             fat32_copy_short_filename(i, filename, dir_data);
@@ -678,6 +696,9 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
             i = fat32_build_filename_long(i, existing_name, buffer);
             if(i >= dir_entry_count || !buffer[i].name[0]){
                 break;
+            }
+            if((uint8_t)buffer[i].name[0] == 0xe5){
+                continue;
             }
         }
         else{
