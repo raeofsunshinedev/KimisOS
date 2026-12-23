@@ -105,6 +105,7 @@ void kernel_panic(char *msg, cpu_registers_t *regs);
 void install_irq_handler(void (*handler)(), uint8_t irqno);
 void *get_irq_handler(uint8_t irqno);
 uint8_t get_in_interrupt();
+void clear_in_interrupt();
 
 extern gdt_desc_t *get_gdt();
 extern void load_tss(uint32_t segment_entry);
@@ -124,9 +125,16 @@ enum KOS_INTERRUPTS{
     KOS_INT_WRITE,
     KOS_INT_REMOVE,
     KOS_INT_CREATE,
+    KOS_INT_READDIR,
+    KOS_INT_STAT,
     KOS_INT_FORK,
     KOS_INT_EXEC,
+    KOS_INT_KILL,
+    KOS_INT_WAITPID,
     KOS_INT_MMAP,
     KOS_INT_MALLOC,
-    KOS_INT_DUP
+    KOS_INT_FREE,
+    KOS_INT_DUP,
+    KOS_INT_MODLOAD,
+    KOS_INT_MODKILL,
 };

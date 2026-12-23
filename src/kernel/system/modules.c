@@ -219,6 +219,23 @@ uint32_t dispatch_message(uint32_t message, ...){
     return result;
 }
 
+int module_load(vfile_t *file){
+    
+    if(!file){
+        return -1;
+    }
+    
+    dirent_t stat = {0};
+    fstat(file, &stat);
+    
+    void *buffer = kmalloc((stat.size + PAGE_SIZE_BYTES - 1 / PAGE_SIZE_BYTES));
+    
+    fread(file, buffer, 0, stat.size);
+    
+    module_start(buffer);
+    return 0;
+}
+
 void module_start(void *ptr){
     void (*entry)(void* api, uint32_t version) = load_elf_dynamic(ptr, PT_SYS);
     if(!entry){
@@ -227,6 +244,7 @@ void module_start(void *ptr){
     }
     (*entry)(module_api, 0);
 }
+
 void modules_init(){
     mlog(MODULE_NAME, "Initializing Boot-Time Modules\n", MLOG_PRINT);
     // kernel_module_t *module = kernel_info->loaded_modules;

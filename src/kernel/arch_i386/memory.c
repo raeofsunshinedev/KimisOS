@@ -13,7 +13,7 @@ uint32_t total_memory = 0;
 uint32_t total_memory_unusable = 0;
 uint32_t memory_limit = 0;
 uint32_t volatile last_allocated = 0;
-extern uint32_t _start;
+extern intptr_t _start;
 extern uint32_t _end;
 mmap_entry_t mmap;
 uint32_t mmap_entry_c;
@@ -536,7 +536,7 @@ void *kmalloc_page_paddr(uint32_t paddr, uint32_t size_pgs){
     return 0;
 }
 void *kfree(void *vaddr){
-    if(heap_base != 0){
+    if(heap_base != 0 && vaddr >= (void *)_start){
         heap_free(vaddr);
         return 0;
     }

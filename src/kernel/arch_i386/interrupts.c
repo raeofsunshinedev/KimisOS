@@ -5,12 +5,19 @@
 #include "../shared/kstdlib.h"
 #include "../shared/memory.h"
 #include "../shared/string.h"
+
+#include "../system/modules.h"
+
 #include <stdint.h>
 
 uint8_t in_interrupt = 0;
 
 uint8_t get_in_interrupt(){
     return in_interrupt;
+}
+void clear_in_interrupt(){
+    in_interrupt = 0;
+    return;
 }
 
 extern void _isr0();
@@ -145,6 +152,7 @@ void *_isr_handler(cpu_registers_t *regs){
 }
 
 cpu_registers_t *syscall(cpu_registers_t *regs){
+    volatile process_t *tproc;
     switch(regs->eax){
         case KOS_INT_EXIT:
             printf("Exiting with code: %x on pid %d\n", regs->ebx, get_current_pid());
@@ -154,7 +162,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             break;
         case KOS_INT_OPEN:
             if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
-                regs->eax = -1;
+                regs->eax = 0;
                 break;
             }
             
@@ -220,6 +228,42 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             }
             fdelete(0, (void*)regs->ebx);
             break;
+        case KOS_INT_READDIR:
+            if(regs->ecx < 0x400000 || regs->ecx > 0xc0000000 || !get_paddr((void*)regs->ecx)){
+                regs->eax = 0;
+                break;
+            }
+            cproc = get_process(get_current_pid());
+            
+            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors){
+                regs->eax = 0;
+                break;
+            }
+            destfile = cproc->file_descriptors[regs->ebx];
+            if(!destfile){
+                regs->eax = 0;
+                break;
+            }
+            regs->eax = readdir(destfile, (void*)regs->ecx, regs->edx, regs->esi);
+            break;
+        case KOS_INT_STAT:
+            if(regs->ecx < 0x400000 || regs->ecx > 0xc0000000 || !get_paddr((void*)regs->ecx)){
+                regs->eax = 0;
+                break;
+            }
+            cproc = get_process(get_current_pid());
+            
+            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors){
+                regs->eax = 0;
+                break;
+            }
+            destfile = cproc->file_descriptors[regs->ebx];
+            if(!destfile){
+                regs->eax = 0;
+                break;
+            }
+            regs->eax = fstat(destfile, (void*)regs->eax);
+            break;
         case KOS_INT_FORK:
             fork(regs);
             break;
@@ -234,6 +278,24 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             }
             exec((void*)regs->ebx, (void*)regs->ecx, regs->edx);
             break;
+        case KOS_INT_KILL:
+            tproc = get_process(regs->ebx);
+            if(!tproc || !tproc->flags.present){
+                regs->eax = -1;
+                break;
+            }
+            kill(regs->ebx, 0);
+            regs->eax = 0;
+            break;
+        case KOS_INT_WAITPID:
+            if(!get_process(regs->ebx) || !get_process(regs->ebx)->flags.present){
+                regs->eax = -1;
+                break;
+            }
+            cproc = get_process(get_current_pid());
+            cproc->waiting_on = regs->ebx;
+            regs->eax = 0;
+            break;
         case KOS_INT_MMAP:
             break;
         case KOS_INT_MALLOC:
@@ -241,11 +303,29 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             regs->eax = (uint32_t)umalloc((regs->ebx + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES, (void*)cproc);
             // printf("Return: %x\n", regs->eax);
             break;
+        case KOS_INT_FREE:
+            if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
+                regs->eax = -1;
+                break;
+            }
+            regs->eax = (intptr_t)kfree((void *)regs->ebx);
+            break;
         case KOS_INT_DUP:
             regs->eax = duplicate_file_descriptor(get_current_pid(), regs->ebx, regs->ecx);
             break;
+        case KOS_INT_MODLOAD:
+            cproc = get_process(get_current_pid());
+            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors){
+                regs->eax = -1;
+                break;
+            }
+            destfile = cproc->file_descriptors[regs->ebx];
+            module_load(destfile);
+            regs->eax = 0;
+            break;
+        case KOS_INT_MODKILL:
         default:
-            printf("Unknown syscall\n");
+            printf("Unknown syscall: %d from process %d\n", regs->ebx, get_current_pid());
     }
     return regs;
 }

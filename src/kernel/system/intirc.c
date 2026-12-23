@@ -80,7 +80,7 @@ void initrc_read(vfile_t *file){
                 printf("Error: Could not find module in Initrc.conf: %s\n", module_name);
                 continue;
             }
-            module_start(module->private);
+            module_load(module);
         }
         else if(!strcmp(statement, "MOUNT")){
             char mount_src_name[512] = {0};

@@ -17,6 +17,11 @@ uint32_t volatile current_queue_index;
 spinlock_t proc_lock;
 
 volatile process_t *get_process(uint32_t pid){
+    
+    if(pid > PROCESS_COUNT){
+        return 0;
+    }
+    
     return &(processes[pid]);
 }
 
@@ -585,7 +590,7 @@ int exec(char *filename, char **argv, uint32_t argc){
             pm_free(old_pd);
         }
     }
-
+    clear_in_interrupt();
     jump_usermode((void *)(stack_top - 16u), entry);
     return 0;
 }

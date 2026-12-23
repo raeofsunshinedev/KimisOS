@@ -67,3 +67,4 @@ uint32_t dispatch_message(uint32_t message, ...);
 uint32_t va_dispatch_message(uint32_t message, va_list vars);
 void modules_init();
 void module_start(void *ptr);
+int module_load(vfile_t *file);
