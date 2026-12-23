@@ -233,6 +233,11 @@ inline uint32_t min_u32(uint32_t a, uint32_t b){
     return a < b ? a : b;
 }
 
+/*
+ * Reads count bytes from an IDE/ATA disk starting at 64-bit byte offset.
+ * Handles unaligned head and tail transfers safely using bounce buffers.
+ * Returns the number of bytes read.
+ */
 int read_disk(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
     if(!file || !ptr){
         return 0;
@@ -241,45 +246,54 @@ int read_disk(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
     const uint32_t LBA28_READ_BOUNDARY = 0x20000;
     const uint32_t LBA48_READ_BOUNDARY = 0x2000000;
     const uint32_t SECTOR_SZ = 0x200;
-    size_t remaining_count = count;
+    uint64_t remaining_count = count;
     if(count == 0) return 0;
     if(offset & 0x1ff){
-        uint32_t aligned_offset = offset & ~0x1ff;
+        uint64_t aligned_offset = offset & ~(uint64_t)0x1ff;
+        uint32_t offset_in_sector = (uint32_t)(offset & 0x1ff);
+        uint32_t max_head = SECTOR_SZ - offset_in_sector;
+        uint32_t head = (count < max_head) ? (uint32_t)count : max_head;
         
         uint8_t *bounce = malloc(api, 1);
+        if(!bounce){
+            return 0;
+        }
         // puts(api, MODULE_NAME, "Unaligned offset. Aligning\n");
         
         ata_read(file, bounce, aligned_offset, SECTOR_SZ);
-        memcpy(bounce + (offset & 0x1ff), ptr, min_u32(count, SECTOR_SZ - offset));
+        memcpy((char *)(bounce + offset_in_sector), (char *)ptr, head);
         free(api, bounce);
-        if(count <= (SECTOR_SZ - offset)){
+        if(count <= max_head){
             // puts(api, MODULE_NAME, "Returning early, no more to read!\n");
             return count;
         }
-        remaining_count -= (SECTOR_SZ - (offset & 0x1ff));
-        ptr += SECTOR_SZ - offset;
+        remaining_count -= head;
         // offset += SECTOR_SZ - offset;
     }
     
     uint32_t max_read_size = drives[file->id].flags.huge ? LBA48_READ_BOUNDARY : LBA28_READ_BOUNDARY;
     // api(MODULE_API_PRINT, MODULE_NAME, "Reading from drive: %d\n", file->id);
     while(remaining_count > 0){
-        size_t to_read = min_u32(max_read_size, remaining_count);
+        size_t to_read = (remaining_count > max_read_size) ? max_read_size : (size_t)remaining_count;
         if(to_read & (PAGE_SIZE_BYTES - 1) && to_read > PAGE_SIZE_BYTES){
             api(MODULE_API_PRINT, MODULE_NAME, "Less than a page!\n");
             to_read -= (to_read & (PAGE_SIZE_BYTES - 1));
         }
+        uint64_t done = count - remaining_count;
         if(to_read < PAGE_SIZE_BYTES){
             uint8_t *bounce = malloc(api, 1);
-            ata_read(file, bounce, offset + (count - remaining_count), PAGE_SIZE_BYTES);
+            if(!bounce){
+                return (int)done;
+            }
+            ata_read(file, bounce, offset + done, PAGE_SIZE_BYTES);
             // api(MODULE_API_PRINT, MODULE_NAME, "count %x, total %x\n", count - remaining_count, to_read);
             for(uint32_t i = 0; i < to_read; i++){
-                ((uint8_t *)ptr)[count-remaining_count + i] = bounce[i];
+                ((uint8_t *)ptr)[(uint32_t)done + i] = bounce[i];
             }
             free(api, bounce);
         }else{
             // api(MODULE_API_PRINT, MODULE_NAME, "ATA Reading (Pre)| File: %x, Ptr: %x, Offset: %x, Count: %x\n", file, ptr + (count - remaining_count), (uint32_t)(offset + count - remaining_count), to_read);
-            ata_read(file, ((uint8_t *)ptr) + (count - remaining_count), offset + (count - remaining_count), to_read);
+            ata_read(file, ((uint8_t *)ptr) + (uint32_t)done, offset + done, to_read);
             // puts(api, MODULE_NAME, "ATA Reading (Post)\n");
         }
         // api(MODULE_API_PRINT, MODULE_NAME, "To read %x, Remaining: %x\n", to_read, remaining_count);
@@ -291,6 +305,11 @@ int read_disk(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
     return count;
 }
 
+/*
+ * Writes count bytes to an IDE/ATA disk starting at 64-bit byte offset.
+ * Handles unaligned head and tail transfers via read-modify-write bounce buffers.
+ * Returns the number of bytes written.
+ */
 int write_disk(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
     if(!file || !ptr){
         return 0;
@@ -299,47 +318,56 @@ int write_disk(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
     const uint32_t LBA28_WRITE_BOUNDARY = 0x20000;
     const uint32_t LBA48_WRITE_BOUNDARY = 0x2000000;
     const uint32_t SECTOR_SZ = 0x200;
-    size_t remaining_count = count;
+    uint64_t remaining_count = count;
     if(count == 0) return 0;
     if(offset & 0x1ff){
-        uint32_t aligned_offset = offset & ~0x1ff;
+        uint64_t aligned_offset = offset & ~(uint64_t)0x1ff;
+        uint32_t offset_in_sector = (uint32_t)(offset & 0x1ff);
+        uint32_t max_head = SECTOR_SZ - offset_in_sector;
+        uint32_t head = (count < max_head) ? (uint32_t)count : max_head;
         
         uint8_t *bounce = malloc(api, 1);
+        if(!bounce){
+            return 0;
+        }
         // puts(api, MODULE_NAME, "Unaligned offset. Aligning\n");
         
         ata_read(file, bounce, aligned_offset, SECTOR_SZ);
-        memcpy(ptr, bounce + (offset & 0x1ff), min_u32(count, SECTOR_SZ - offset));
+        memcpy((char *)ptr, (char *)(bounce + offset_in_sector), head);
         ata_write(file, bounce, aligned_offset, SECTOR_SZ);
         free(api, bounce);
-        if(count <= (SECTOR_SZ - offset)){
+        if(count <= max_head){
             // puts(api, MODULE_NAME, "Returning early, no more to read!\n");
             return count;
         }
-        remaining_count -= (SECTOR_SZ - (offset & 0x1ff));
-        ptr += SECTOR_SZ - offset;
+        remaining_count -= head;
         // offset += SECTOR_SZ - offset;
     }
     
     uint32_t max_read_size = drives[file->id].flags.huge ? LBA48_WRITE_BOUNDARY : LBA28_WRITE_BOUNDARY;
     // api(MODULE_API_PRINT, MODULE_NAME, "Reading from drive: %d\n", file->id);
     while(remaining_count > 0){
-        size_t to_write = min_u32(max_read_size, remaining_count);
+        size_t to_write = (remaining_count > max_read_size) ? max_read_size : (size_t)remaining_count;
         if(to_write & (PAGE_SIZE_BYTES - 1) && to_write > PAGE_SIZE_BYTES){
             api(MODULE_API_PRINT, MODULE_NAME, "Less than a page!\n");
             to_write -= (to_write & (PAGE_SIZE_BYTES - 1));
         }
+        uint64_t done = count - remaining_count;
         if(to_write < PAGE_SIZE_BYTES){
             uint8_t *bounce = malloc(api, 1);
-            ata_read(file, bounce, offset + (count - remaining_count), PAGE_SIZE_BYTES);
+            if(!bounce){
+                return (int)done;
+            }
+            ata_read(file, bounce, offset + done, PAGE_SIZE_BYTES);
             // api(MODULE_API_PRINT, MODULE_NAME, "count %x, total %x\n", count - remaining_count, to_read);
             for(uint32_t i = 0; i < to_write; i++){
-                ((uint8_t *)bounce)[i] = ((uint8_t*)ptr)[count-remaining_count + i];
+                ((uint8_t *)bounce)[i] = ((uint8_t*)ptr)[(uint32_t)done + i];
             }
-            ata_write(file, bounce, offset + count - remaining_count, PAGE_SIZE_BYTES);
+            ata_write(file, bounce, offset + done, PAGE_SIZE_BYTES);
             free(api, bounce);
         }else{
             // api(MODULE_API_PRINT, MODULE_NAME, "ATA Reading (Pre)| File: %x, Ptr: %x, Offset: %x, Count: %x\n", file, ptr + (count - remaining_count), (uint32_t)(offset + count - remaining_count), to_read);
-            ata_write(file, ((uint8_t *)ptr) + (count - remaining_count), offset + (count - remaining_count), to_write);
+            ata_write(file, ((uint8_t *)ptr) + (uint32_t)done, offset + done, to_write);
             // puts(api, MODULE_NAME, "ATA Reading (Post)\n");
         }
         // api(MODULE_API_PRINT, MODULE_NAME, "To read %x, Remaining: %x\n", to_read, remaining_count);

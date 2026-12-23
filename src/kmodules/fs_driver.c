@@ -42,18 +42,23 @@ uint32_t fat32_cache_open(fat_open_file_t *file){
         return i;
     }
     //failed to add to list, realloc and try again.
-    uint32_t used_pages = (open_file_cache_size + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES;
+    uint32_t used_pages = (open_file_cache_size * sizeof(fat_open_file_t *) + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES;
     uint32_t new_pages = used_pages + 4;
     // api(MODULE_API_PRINT, MODULE_NAME, "Failed to add to list: Need pages: %d | Used pages: %d\n", new_pages, used_pages);
     fat_open_file_t **new_cache = malloc(api, new_pages);
-    for(uint32_t i = 0; i < new_pages * PAGE_SIZE_BYTES / sizeof(uint32_t); i++){
-        new_cache = 0;
+    if(!new_cache){
+        return -1;
     }
-    memcpy(open_file_cache, new_cache, open_file_cache_size * sizeof(fat_open_file_t **));
-    open_file_cache_size = (new_pages * PAGE_SIZE_BYTES)/sizeof(fat_open_file_t **);
+    for(uint32_t i = 0; i < new_pages * PAGE_SIZE_BYTES / sizeof(uint32_t); i++){
+        new_cache[i] = 0;
+    }
     
     // api(MODULE_API_PRINT, MODULE_NAME, "New cache size: %x\n", open_file_cache_size);
-    free(api, open_file_cache);
+    if(open_file_cache){
+        memcpy(open_file_cache, new_cache, open_file_cache_size * sizeof(fat_open_file_t **));
+        free(api, open_file_cache);
+    }
+    open_file_cache_size = (new_pages * PAGE_SIZE_BYTES)/sizeof(fat_open_file_t **);
     open_file_cache = new_cache;
     
     return fat32_cache_open(file);
@@ -134,31 +139,147 @@ static void fat_mutex_unlock(fat_mutex_t *mutex){
     }
 }
 
+/*
+ * Computes the 64-bit byte offset on the backing device for a FAT32 cluster.
+ */
+static inline uint64_t fat32_cluster_to_offset(const fat_mount_t *mount, uint32_t cluster){
+    uint64_t cluster_size = (uint64_t)mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster;
+    uint64_t data_start = (uint64_t)mount->data_start_sector * mount->bpb->bytes_per_sector;
+    return data_start + ((uint64_t)(cluster - 2) * cluster_size);
+}
+
+/*
+ * Flushes the dirty cached FAT window to every FAT copy on disk, clamped to
+ * FAT1's byte size so writes never overrun past a FAT copy.
+ * Caller must serialize access to mount.
+ */
+static void fat32_flush_fat_cache_unlocked(fat_mount_t *mount){
+    if(!mount || !mount->bpb || !mount->mount_src || !mount->fat_cache || !mount->flags.cache_dirty){
+        return;
+    }
+    uint32_t sector_bytes = mount->bpb->bytes_per_sector;
+    uint64_t fat_bytes = (uint64_t)mount->bpb->sectors_per_fat * sector_bytes;
+    uint64_t window_off = (uint64_t)mount->fat_cache_start * sizeof(uint32_t);
+    uint64_t window_bytes = (uint64_t)mount->fat_cache_size * sizeof(uint32_t);
+    if(window_off < fat_bytes && window_bytes > 0){
+        if(window_bytes > fat_bytes - window_off){
+            window_bytes = fat_bytes - window_off;
+        }
+        for(uint8_t f = 0; f < mount->bpb->fat_count; f++){
+            uint64_t fat_copy_start = ((uint64_t)mount->fat_start_sector + (uint64_t)f * mount->bpb->sectors_per_fat) * sector_bytes;
+            fwrite(api, mount->mount_src, (char *)mount->fat_cache, fat_copy_start + window_off, window_bytes);
+        }
+    }
+    mount->flags.cache_dirty = 0;
+}
+
+/*
+ * Flushes the single FAT sector containing entry index to every FAT copy on
+ * disk, clamped to FAT1's byte size, and clears cache_dirty.
+ * Caller must serialize access to mount.
+ */
+static void fat32_flush_fat_sector_unlocked(fat_mount_t *mount, uint32_t index){
+    if(!mount || !mount->bpb || !mount->mount_src || !mount->fat_cache || !mount->flags.cache_dirty){
+        return;
+    }
+    if(index < mount->fat_cache_start || index >= mount->fat_cache_start + mount->fat_cache_size){
+        fat32_flush_fat_cache_unlocked(mount);
+        return;
+    }
+    uint32_t sector_bytes = mount->bpb->bytes_per_sector;
+    uint64_t fat_bytes = (uint64_t)mount->bpb->sectors_per_fat * sector_bytes;
+    uint32_t local_byte_off = (index - mount->fat_cache_start) * sizeof(uint32_t);
+    uint32_t local_sector_off = local_byte_off & ~(sector_bytes - 1u);
+    uint64_t entry_sector_off = ((uint64_t)mount->fat_cache_start * sizeof(uint32_t)) + local_sector_off;
+    if(entry_sector_off < fat_bytes){
+        uint64_t write_len = sector_bytes;
+        if(write_len > fat_bytes - entry_sector_off){
+            write_len = fat_bytes - entry_sector_off;
+        }
+        for(uint8_t f = 0; f < mount->bpb->fat_count; f++){
+            uint64_t fat_copy_start = ((uint64_t)mount->fat_start_sector + (uint64_t)f * mount->bpb->sectors_per_fat) * sector_bytes;
+            fwrite(api, mount->mount_src, (char *)mount->fat_cache + local_sector_off, fat_copy_start + entry_sector_off, write_len);
+        }
+    }
+    mount->flags.cache_dirty = 0;
+}
+
+/*
+ * Writes updated free-cluster count and next-free hint back to the on-disk
+ * FSInfo sector when dirty and valid. Caller must serialize access to mount.
+ */
+static void fat32_flush_fsinfo_unlocked(fat_mount_t *mount){
+    if(!mount || !mount->bpb || !mount->mount_src || !mount->flags.fs_info_dirty){
+        return;
+    }
+    uint16_t fsinfo_sector = mount->bpb->fsinfo_sector;
+    if(fsinfo_sector == 0 || fsinfo_sector >= mount->bpb->reserved_sectors){
+        mount->flags.fs_info_dirty = 0;
+        return;
+    }
+    fsinfo_t *fsinfo = malloc(api, 1);
+    if(!fsinfo){
+        return;
+    }
+    uint64_t fsinfo_offset = (uint64_t)fsinfo_sector * mount->bpb->bytes_per_sector;
+    fread(api, mount->mount_src, (char *)fsinfo, fsinfo_offset, sizeof(fsinfo_t));
+    if(fat32_check_fsinfo(fsinfo)){
+        fsinfo->last_free_cluster_count = mount->last_free_cluster_count;
+        fsinfo->first_free_cluster = mount->fat_search_start;
+        fwrite(api, mount->mount_src, (char *)fsinfo, fsinfo_offset, sizeof(fsinfo_t));
+    }
+    free(api, fsinfo);
+    mount->flags.fs_info_dirty = 0;
+}
+
+/*
+ * Loads the FAT cache window containing cluster entry index, flushing any
+ * dirty window first and clamping reads to FAT1's byte size.
+ */
 void recache_fat32_table(uint32_t index, uint32_t size, uint32_t mount_index){
-    uint8_t new_allocation  = 0;
-    if(!fat32_mounts[mount_index].fat_cache){
+    (void)size;
+    fat_mount_t *mount = &fat32_mounts[mount_index];
+    if(!mount->bpb || !mount->mount_src){
+        return;
+    }
+    uint32_t cache_bytes = FAT_CACHE_SIZE_ENTRIES * sizeof(uint32_t);
+    uint8_t new_allocation = 0;
+    if(!mount->fat_cache){
         new_allocation = 1;
-        fat32_mounts[mount_index].fat_cache = malloc(api, (FAT_CACHE_SIZE_ENTRIES * sizeof(uint32_t) + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES);
+        mount->fat_cache = malloc(api, (cache_bytes + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES);
+        if(!mount->fat_cache){
+            mount->fat_cache_size = 0;
+            return;
+        }
     }
-    uint32_t min_fat_index = fat32_mounts[mount_index].fat_cache_start;
-    uint32_t max_fat_index = min_fat_index + fat32_mounts[mount_index].fat_cache_size;
-    
-    uint32_t fat_start = fat32_mounts[mount_index].fat_start_sector * fat32_mounts[mount_index].mount_src->block_size_bytes;
-    
-    if(!new_allocation && fat32_mounts[mount_index].flags.cache_dirty){
-        fwrite(api, fat32_mounts[mount_index].mount_src, fat32_mounts[mount_index].fat_cache, fat_start + min_fat_index * sizeof(uint32_t), FAT_CACHE_SIZE_ENTRIES * sizeof(uint32_t));
+
+    if(!new_allocation && mount->flags.cache_dirty){
+        fat32_flush_fat_cache_unlocked(mount);
     }
-    //clear the lower bits
-    //FAT_CACHE_SIZE_ENTRIES should be a power of two
-    min_fat_index = index & -FAT_CACHE_SIZE_ENTRIES;
-    
-    fat32_mounts[mount_index].fat_cache_start = min_fat_index;
-    fat32_mounts[mount_index].fat_cache_size = FAT_CACHE_SIZE_ENTRIES;
-    fat32_mounts[mount_index].flags.cache_dirty = 0;
-    // puts(api, MODULE_NAME, "Pre read!\n");
-    // api(MODULE_API_PRINT, MODULE_NAME, "Mount src id: %d\n", fat32_mounts[mount_index].mount_src->id);
-    fread(api, fat32_mounts[mount_index].mount_src, fat32_mounts[mount_index].fat_cache, fat_start + min_fat_index * sizeof(uint32_t), FAT_CACHE_SIZE_ENTRIES * sizeof(uint32_t));
-    // puts(api, MODULE_NAME, "Post read!\n");
+
+    // Clear the lower bits; FAT_CACHE_SIZE_ENTRIES should be a power of two.
+    uint32_t min_fat_index = index & -FAT_CACHE_SIZE_ENTRIES;
+    uint64_t fat_start = (uint64_t)mount->fat_start_sector * mount->bpb->bytes_per_sector;
+    uint64_t fat_bytes = (uint64_t)mount->bpb->sectors_per_fat * mount->bpb->bytes_per_sector;
+    uint64_t window_off = (uint64_t)min_fat_index * sizeof(uint32_t);
+
+    mount->fat_cache_start = min_fat_index;
+    mount->flags.cache_dirty = 0;
+    if(window_off >= fat_bytes){
+        memclr((char *)mount->fat_cache, cache_bytes);
+        mount->fat_cache_size = 0;
+        return;
+    }
+
+    uint64_t read_bytes = cache_bytes;
+    if(read_bytes > fat_bytes - window_off){
+        read_bytes = fat_bytes - window_off;
+    }
+    fread(api, mount->mount_src, (char *)mount->fat_cache, fat_start + window_off, read_bytes);
+    if(read_bytes < cache_bytes){
+        memclr((char *)mount->fat_cache + (uint32_t)read_bytes, cache_bytes - (uint32_t)read_bytes);
+    }
+    mount->fat_cache_size = (uint32_t)(read_bytes / sizeof(uint32_t));
 }
 //returns zero if OOB, returns 1 if in bounds
 uint8_t fat32_check_bounds(uint32_t index, uint32_t mount_index){
@@ -174,28 +295,57 @@ uint8_t fat32_check_bounds(uint32_t index, uint32_t mount_index){
     return 1;
 }
 
+/*
+ * Updates FAT entry index to value, updates free-cluster tracking, and
+ * immediately flushes the modified FAT sector (to all FAT copies) and FSInfo.
+ */
 void fat32_set_next_cluster(uint32_t index, uint32_t value, uint32_t mount_index){
-    uint32_t min_fat_index = fat32_mounts[mount_index].fat_cache_start;
-    uint32_t max_fat_index = min_fat_index + fat32_mounts[mount_index].fat_cache_size;
+    fat_mount_t *mount = &fat32_mounts[mount_index];
     if(!fat32_check_bounds(index, mount_index)){
         recache_fat32_table(index, FAT_CACHE_SIZE_ENTRIES, mount_index);
-        min_fat_index = fat32_mounts[mount_index].fat_cache_start;
     }
-    fat32_mounts[mount_index].flags.cache_dirty = 1;
-    fat32_mounts[mount_index].fat_cache[index - min_fat_index] = value;
-    if(value == 0 && index >= 2 && index < fat32_mounts[mount_index].fat_search_start){
-        fat32_mounts[mount_index].fat_search_start = index;
+    if(!fat32_check_bounds(index, mount_index)){
+        return;
     }
+    uint32_t min_fat_index = mount->fat_cache_start;
+    uint32_t prev = mount->fat_cache[index - min_fat_index];
+    mount->fat_cache[index - min_fat_index] = value;
+    mount->flags.cache_dirty = 1;
+
+    if(index >= 2){
+        if(prev == 0 && value != 0){
+            if(mount->last_free_cluster_count != 0xFFFFFFFFu && mount->last_free_cluster_count > 0){
+                mount->last_free_cluster_count--;
+            }
+            if(mount->fat_search_start == index){
+                mount->fat_search_start = index + 1;
+            }
+            mount->flags.fs_info_dirty = 1;
+        }
+        else if(prev != 0 && value == 0){
+            if(mount->last_free_cluster_count != 0xFFFFFFFFu){
+                mount->last_free_cluster_count++;
+            }
+            if(index < mount->fat_search_start){
+                mount->fat_search_start = index;
+            }
+            mount->flags.fs_info_dirty = 1;
+        }
+    }
+
+    // Write-through: persist dirty FAT sector to all FAT copies and sync FSInfo.
+    fat32_flush_fat_sector_unlocked(mount, index);
+    fat32_flush_fsinfo_unlocked(mount);
 }
 
 uint32_t fat32_get_next_cluster(uint32_t index, uint32_t mount_index){
-    uint32_t min_fat_index = fat32_mounts[mount_index].fat_cache_start;
-    uint32_t max_fat_index = min_fat_index + fat32_mounts[mount_index].fat_cache_size;
-    // api(MODULE_API_PRINT, MODULE_NAME, "Parent id: %d\n", fat32_mounts[mount_index].mount_src->id);
     if(!fat32_check_bounds(index, mount_index)){
         recache_fat32_table(index, FAT_CACHE_SIZE_ENTRIES, mount_index);
-        min_fat_index = fat32_mounts[mount_index].fat_cache_start;
     }
+    if(!fat32_check_bounds(index, mount_index)){
+        return FAT32_EOC;
+    }
+    uint32_t min_fat_index = fat32_mounts[mount_index].fat_cache_start;
     return fat32_mounts[mount_index].fat_cache[index - min_fat_index];
 }
 
@@ -231,7 +381,7 @@ uint32_t fat32_read_dirent(fat_dirent_t *dirent, char *buffer, uint32_t mount_in
     while(cluster < FAT32_EOC_MIN){
         // api(MODULE_API_PRINT, MODULE_NAME, "Cluster: %x\n", cluster);
         
-        uint32_t cluster_offset_start = (mount->data_start_sector + ((cluster - 2) * mount->bpb->sectors_per_cluster)) * mount->bpb->bytes_per_sector;
+        uint64_t cluster_offset_start = fat32_cluster_to_offset(mount, cluster);
         
         // api(MODULE_API_PRINT, MODULE_NAME, "Data Offset: %x\n", cluster_offset_start);
         // api(MODULE_API_PRINT, MODULE_NAME, "Mount_src->id: %d\n", mount->mount_src->id);
@@ -247,32 +397,39 @@ uint32_t fat32_read_dirent(fat_dirent_t *dirent, char *buffer, uint32_t mount_in
     return 0;
 }
 
-uint32_t fat32_build_filename_long(uint32_t start_index, char *filename, fat_dirent_t *dir_data){
+uint32_t fat32_build_filename_long(uint32_t start_index, char *filename, fat_dirent_t *dir_data, uint32_t entry_count){
     const uint32_t LFN_ENTRY_CHAR_COUNT = 13;
-    if(!dir_data || !filename || dir_data[start_index].flags != FAT32_LONG_FILE_NAME){
+    const uint32_t LFN_MAX_ENTRY_NO = 19;
+    if(!dir_data || !filename || start_index >= entry_count || dir_data[start_index].flags != FAT32_LONG_FILE_NAME){
         return start_index;
     }
     uint32_t index = start_index;
-    while(dir_data[index].flags == FAT32_LONG_FILE_NAME && dir_data[index].name[0] && (uint8_t)dir_data[index].name[0] != 0xe5){
+    while(index < entry_count && dir_data[index].flags == FAT32_LONG_FILE_NAME && dir_data[index].name[0] && (uint8_t)dir_data[index].name[0] != 0xe5){
         fat_lfn_t *lfn_ent = (fat_lfn_t *)&(dir_data[index]);
-        uint32_t filename_index_start = ((lfn_ent->entry_no & 0x3f) - 1) * LFN_ENTRY_CHAR_COUNT; //Strip `last entry` flag and zero index
+        uint32_t seq = lfn_ent->entry_no & 0x3fu; //Strip `last entry` flag
+        if(seq == 0 || seq > LFN_MAX_ENTRY_NO){
+            index++;
+            continue;
+        }
+        uint32_t filename_index_start = (seq - 1u) * LFN_ENTRY_CHAR_COUNT;
         
         uint32_t i = 0;
         uint32_t j = 0;
         for(j = 0; j < sizeof(lfn_ent->name0)/sizeof(uint16_t); i++, j++){
             if(lfn_ent->name0[j] == 0xffff || lfn_ent->name0[j] == 0x0000) break;
-            filename[i + filename_index_start] = lfn_ent->name0[j];
+            if(i + filename_index_start < 255u) filename[i + filename_index_start] = lfn_ent->name0[j];
         }
         for(j = 0; j < sizeof(lfn_ent->name1)/sizeof(uint16_t); i++, j++){
             if(lfn_ent->name1[j] == 0xffff || lfn_ent->name1[j] == 0x0000) break;
-            filename[i + filename_index_start] = lfn_ent->name1[j];
+            if(i + filename_index_start < 255u) filename[i + filename_index_start] = lfn_ent->name1[j];
         }
         for(j = 0; j < sizeof(lfn_ent->name2)/sizeof(uint16_t); i++, j++){
             if(lfn_ent->name2[j] == 0xffff || lfn_ent->name2[j] == 0x0000) break;
-            filename[i + filename_index_start] = lfn_ent->name2[j];
+            if(i + filename_index_start < 255u) filename[i + filename_index_start] = lfn_ent->name2[j];
         }
         index++;
     }
+    filename[255] = 0;
     return index;
 }
 
@@ -384,13 +541,26 @@ void fat32_copy_short_filename(uint32_t index, char *filename, fat_dirent_t *dir
     filename[out] = 0;
 }
 
-fat_dirent_t *fat32_search_dir(char *path, fat_dirent_t *dir_data, uint32_t *dirent_index){
+fat_dirent_t *fat32_search_dir(char *path, fat_dirent_t *dir_data, uint32_t entry_count, uint32_t *dirent_index){
+    if(!path || !dir_data || !dirent_index){
+        return 0;
+    }
     uint32_t i = 0;
-    const int DIR_ENT_MAX = 65536;
-    while(dir_data[i].name[0] && i < DIR_ENT_MAX){
+    while(i < entry_count && dir_data[i].name[0]){
+        if((uint8_t)dir_data[i].name[0] == 0xe5){
+            i++;
+            continue;
+        }
         char filename[256] = {0};
         if(dir_data[i].flags == FAT32_LONG_FILE_NAME){
-            i = fat32_build_filename_long(i, filename, dir_data);
+            i = fat32_build_filename_long(i, filename, dir_data, entry_count);
+            if(i >= entry_count || !dir_data[i].name[0]){
+                break;
+            }
+            if((uint8_t)dir_data[i].name[0] == 0xe5){
+                i++;
+                continue;
+            }
         }
         else{
             fat32_copy_short_filename(i, filename, dir_data);
@@ -405,6 +575,8 @@ fat_dirent_t *fat32_search_dir(char *path, fat_dirent_t *dir_data, uint32_t *dir
     }
     return 0;
 }
+
+static fat_dirent_t *fat32_read_dir_chain(uint32_t start_cluster, uint32_t mount_index, uint32_t *out_clusters);
 
 fat_open_file_t *resolve_path(char *path, vfile_t *parent){
     const uint32_t MAX_TOKENS = PAGE_SIZE_BYTES/4;
@@ -451,19 +623,24 @@ fat_open_file_t *resolve_path(char *path, vfile_t *parent){
     fat_dirent_t last_parent_dir = {0};
     fat_dirent_t parent_dir = {0};
     uint32_t dirent_index = 0;
+    fat_mount_t const* mount = &fat32_mounts[parent->id];
+    uint32_t cluster_size_bytes = mount->bpb->sectors_per_cluster * mount->bpb->bytes_per_sector;
     for(uint32_t i = 0; i < pathname_entries; i++){
-        // api(MODULE_API_PRINT, MODULE_NAME, "Subpath: %s\n", path_tokens[i]);
-        
-        uint32_t size_to_alloc = parent_dir.name[0] ? (parent_dir.size + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES : 8;
-        size_to_alloc += (!size_to_alloc * 8);
-        
-        // api(MODULE_API_PRINT, MODULE_NAME, "Size to alloc: %d\n", size_to_alloc);
-        fat_dirent_t *dir_data = malloc(api, size_to_alloc);
-        
-        // api(MODULE_API_PRINT, MODULE_NAME, "Parent->ID: %d\n", fat32_mounts[parent->id].mount_src->id);
-        fat32_read_dirent(&parent_dir, (char *)dir_data, parent->id);
-        
-        fat_dirent_t *result = fat32_search_dir(path_tokens[i], dir_data, &dirent_index);
+        // Size dir_data to the actual directory cluster chain length.
+        uint32_t start_cluster = parent_dir.name[0]
+            ? (((uint32_t)parent_dir.cluster_high << 16) | parent_dir.cluster_low)
+            : mount->bpb->root_dir_cluster;
+        uint32_t cluster_count = 0;
+        fat_dirent_t *dir_data = fat32_read_dir_chain(start_cluster, parent->id, &cluster_count);
+        if(!dir_data || cluster_count == 0){
+            if(dir_data){
+                free(api, dir_data);
+            }
+            err_in_search = 1;
+            break;
+        }
+        uint32_t entry_count = (cluster_count * cluster_size_bytes) / sizeof(fat_dirent_t);
+        fat_dirent_t *result = fat32_search_dir(path_tokens[i], dir_data, entry_count, &dirent_index);
         
         if(!result){
             free(api, dir_data);
@@ -491,7 +668,7 @@ fat_open_file_t *resolve_path(char *path, vfile_t *parent){
     
     returnable->first_cluster = (uint32_t)(parent_dir.cluster_high << 16) | parent_dir.cluster_low;
     if(!last_parent_dir.name[0]){
-        returnable->dirent_cluster = fat32_mounts[parent->id].bpb->root_dir_cluster;
+        returnable->dirent_cluster = mount->bpb->root_dir_cluster;
         returnable->dirent_offset = dirent_index;
     }
     else{
@@ -501,8 +678,6 @@ fat_open_file_t *resolve_path(char *path, vfile_t *parent){
     returnable->file_flags = parent_dir.flags;
     returnable->mount_index = parent->id;
     returnable->size_bytes = parent_dir.size;
-    fat_mount_t const* mount = &fat32_mounts[parent->id];
-    uint32_t cluster_size_bytes = mount->bpb->sectors_per_cluster * mount->bpb->bytes_per_sector;
     returnable->size_clusters = (parent_dir.size + cluster_size_bytes - 1)/cluster_size_bytes;
     
     //construct fat_open_file_t *and retur
@@ -537,7 +712,16 @@ vfile_t *fat32_open(char *path, vfile_t *parent){
     to_return->flags = translate_fat32_flags_to_vfile(file->file_flags);
     to_return->id = file->mount_index;
     //cache entry
-    to_return->offset = fat32_cache_open(file);
+    
+    uint32_t cache_index = fat32_cache_open(file);
+    
+    if(cache_index == -1){
+        free(api, to_return);
+        free(api, file);
+        return 0;
+    }
+    to_return->offset = cache_index;
+    
     to_return->private = file;
     to_return->block_size_bytes = 0;
     to_return->refcount = 1;
@@ -640,7 +824,7 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
         }
     }
     else{
-        while(cluster < FAT32_EOC){
+        while(cluster < FAT32_EOC_MIN){
             cluster_count++;
             last_cluster = cluster;
             cluster = fat32_get_next_cluster(cluster, parent->id);
@@ -661,9 +845,12 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
         }
         char existing_name[256] = {0};
         if(buffer[i].flags == FAT32_LONG_FILE_NAME){
-            i = fat32_build_filename_long(i, existing_name, buffer);
+            i = fat32_build_filename_long(i, existing_name, buffer, dir_entry_count);
             if(i >= dir_entry_count || !buffer[i].name[0]){
                 break;
+            }
+            if((uint8_t)buffer[i].name[0] == 0xe5){
+                continue;
             }
         }
         else{
@@ -703,7 +890,7 @@ vfile_t *fat32_create(vfile_t *parent, char *path, FS_FILE_FLAGS flags){
             if(buffer[i+j].name[0] == 0){
                 break;
             }
-            if(buffer[i+j].name[0] != 0xe5){
+            if((uint8_t)buffer[i+j].name[0] != 0xe5){
                 found = 0;
                 i += j;
                 break;
@@ -864,7 +1051,7 @@ static fat_dirent_t *fat32_read_dir_chain(uint32_t start_cluster, uint32_t mount
     cluster = start_cluster;
     uint32_t idx = 0;
     while(cluster >= 2 && cluster < FAT32_EOC_MIN && idx < cluster_count){
-        uint64_t read_offset = (mount->data_start_sector + ((cluster - 2) * mount->bpb->sectors_per_cluster)) * mount->bpb->bytes_per_sector;
+        uint64_t read_offset = fat32_cluster_to_offset(mount, cluster);
         fread(api, mount->mount_src, (char *)buffer + idx * cluster_size_bytes, read_offset, cluster_size_bytes);
         cluster = fat32_get_next_cluster(cluster, mount_index);
         idx++;
@@ -952,7 +1139,7 @@ int fat32_readdir(vfile_t *file, dirent_t *buffer, uint32_t offset, uint32_t cou
 
         char entry_name[256] = {0};
         if(dir_data[i].flags == FAT32_LONG_FILE_NAME){
-            i = fat32_build_filename_long(i, entry_name, dir_data);
+            i = fat32_build_filename_long(i, entry_name, dir_data, entry_count);
             if(i >= entry_count || dir_data[i].name[0] == 0){
                 break;
             }
@@ -1074,7 +1261,7 @@ int fat32_delete(vfile_t *file, char *child){
         uint32_t lfn_start = i;
         char entry_name[256] = {0};
         if(dir_data[i].flags == FAT32_LONG_FILE_NAME){
-            i = fat32_build_filename_long(i, entry_name, dir_data);
+            i = fat32_build_filename_long(i, entry_name, dir_data, entry_count);
             if(i >= entry_count || dir_data[i].name[0] == 0){
                 break;
             }
@@ -1129,7 +1316,7 @@ int fat32_delete(vfile_t *file, char *child){
         uint32_t wcluster = start_cluster;
         uint32_t idx = 0;
         while(wcluster >= 2 && wcluster < FAT32_EOC_MIN && idx < cluster_count){
-            uint64_t write_offset = (mount->data_start_sector + ((wcluster - 2) * mount->bpb->sectors_per_cluster)) * mount->bpb->bytes_per_sector;
+            uint64_t write_offset = fat32_cluster_to_offset(mount, wcluster);
             fwrite(api, mount->mount_src, (char *)dir_data + idx * cluster_size_bytes, write_offset, cluster_size_bytes);
             wcluster = fat32_get_next_cluster(wcluster, mount_index);
             idx++;
@@ -1155,36 +1342,68 @@ int fat32_delete(vfile_t *file, char *child){
     return result;
 }
 
+/*
+ * Writes updated size, starting cluster, and flags for an open file back to
+ * its parent directory entry on disk.
+ * Returns 0 on success, -1 on error.
+ */
 int dirent_writeback(vfile_t *file){
+    if(!file || !file->private){
+        return -1;
+    }
     fat_open_file_t *open_file = file->private;
+    if(open_file->mount_index >= MAX_MOUNT_COUNT){
+        return -1;
+    }
     fat_mount_t *mount = &fat32_mounts[open_file->mount_index];
-    uint32_t cluster_size_bytes = (mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster);
+    if(!mount->bpb || !mount->mount_src){
+        return -1;
+    }
+    uint32_t cluster_size_bytes = (uint32_t)mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster;
+    if(cluster_size_bytes < sizeof(fat_dirent_t)){
+        return -1;
+    }
 
-    size_t dirents_per_cluster = cluster_size_bytes/sizeof(fat_dirent_t);
+    size_t dirents_per_cluster = cluster_size_bytes / sizeof(fat_dirent_t);
     uint32_t dirent_index = open_file->dirent_offset;
-    
+    uint32_t target_cluster_step = dirent_index / dirents_per_cluster;
+
     uint32_t cluster = open_file->dirent_cluster;
-    for(uint32_t i = 0; i < dirent_index/dirents_per_cluster; i++){
-        if(cluster >= FAT32_EOC && i < (dirent_index/dirents_per_cluster - 1)){
+    if(cluster == 0){
+        // Root directory has no parent directory entry to write back.
+        return 0;
+    }
+    if(cluster < 2 || cluster >= FAT32_EOC_MIN){
+        puts(api, MODULE_NAME, "Error: Invalid starting cluster for dirent writeback\n");
+        return -1;
+    }
+    for(uint32_t i = 0; i < target_cluster_step; i++){
+        cluster = fat32_get_next_cluster(cluster, open_file->mount_index);
+        if(cluster < 2 || cluster >= FAT32_EOC_MIN){
             puts(api, MODULE_NAME, "Error: Reached end of cluster chain before reaching dirent's cluster\n");
-            api(MODULE_API_PRINT, MODULE_NAME, "Cluster Index: %x, Dirent Index: %x, #%d in chain\n", dirent_index/dirents_per_cluster, dirent_index, i);
+            api(MODULE_API_PRINT, MODULE_NAME, "Cluster Index: %x, Dirent Index: %x, #%d in chain\n", target_cluster_step, dirent_index, i);
             puts(api, MODULE_NAME, "Data is malformed, Or memory corruption has occured (or there's a bug in the code). Please report this bug at https://github.com/raeofsunshinedev/kimisos \n");
             return -1;
         }
-        cluster = fat32_get_next_cluster(cluster, open_file->mount_index);
     }
-    fat_dirent_t *dir = malloc(api, 1);
-    uint64_t cluster_offset_bytes = ((cluster - 2) * cluster_size_bytes) + mount->data_start_sector * mount->bpb->bytes_per_sector;
-    fread(api, mount->mount_src, dir, cluster_offset_bytes, PAGE_SIZE_BYTES);
+
+    uint32_t dir_pages = (cluster_size_bytes + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES;
+    fat_dirent_t *dir = malloc(api, dir_pages);
+    if(!dir){
+        return -1;
+    }
+    uint64_t cluster_offset_bytes = fat32_cluster_to_offset(mount, cluster);
+    fread(api, mount->mount_src, (char *)dir, cluster_offset_bytes, cluster_size_bytes);
     uint32_t index_adj = dirent_index % dirents_per_cluster;
-    
+
     dir[index_adj].size = open_file->size_bytes;
     dir[index_adj].cluster_high = (open_file->first_cluster >> 16);
     dir[index_adj].cluster_low = (open_file->first_cluster & 0xffff);
     dir[index_adj].flags = open_file->file_flags;
     //TODO: Put creation time in here (eventually)
-    fwrite(api, mount->mount_src, dir, cluster_offset_bytes, PAGE_SIZE_BYTES);
-    
+    fwrite(api, mount->mount_src, (char *)dir, cluster_offset_bytes, cluster_size_bytes);
+    free(api, dir);
+    return 0;
 }
 
 int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
@@ -1202,16 +1421,16 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
     uint32_t cluster_size_bytes = (mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster);
 #ifdef __i386__
     // api(MODULE_API_PRINT, MODULE_NAME, "Test %x\n", udiv64(8, 2));
-    uint32_t clusters_until_start = udiv64(offset, cluster_size_bytes);
-    uint32_t clusters_to_write = udiv64(count + cluster_size_bytes - 1, cluster_size_bytes);
+    uint64_t clusters_until_start = udiv64(offset, cluster_size_bytes);
+    uint64_t clusters_to_write = udiv64(count + cluster_size_bytes - 1, cluster_size_bytes);
 #else
-    uint32_t clusters_until_start = offset / cluster_size_bytes;
-    uint32_t clusters_to_write = (count + cluster_size_bytes - 1)/ cluster_size_bytes;
+    uint64_t clusters_until_start = offset / cluster_size_bytes;
+    uint64_t clusters_to_write = (count + cluster_size_bytes - 1)/ cluster_size_bytes;
 #endif
     uint32_t current_cluster = first_cluster;
     uint32_t last_cluster = 0;
     // uint32_t free = fat32_get_free_cluster(open_file->mount_index);
-    for(int i = 0; i < clusters_until_start; i++){
+    for(uint64_t i = 0; i < clusters_until_start; i++){
         // api(MODULE_API_PRINT, MODULE_NAME, "Getting cluster: %x\n", free);
         last_cluster = current_cluster;
         current_cluster = fat32_get_next_cluster(current_cluster, open_file->mount_index);
@@ -1227,17 +1446,16 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
             fat32_set_next_cluster(new_cluster, FAT32_EOC, open_file->mount_index);
             fat_mutex_unlock(&(mount->mutex));
             //write zeros to the newly allocated cluster;
-            uint32_t *cleared = malloc(api, 1);
+            uint32_t *cleared = malloc(api, (cluster_size_bytes + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES);
             if(!cleared){
                 return 0;
             }
-            for(uint32_t j = 0; j < PAGE_SIZE_BYTES / sizeof(uint32_t); j++){
+            for(uint32_t j = 0; j < cluster_size_bytes / sizeof(uint32_t); j++){
                 cleared[j] = 0;
             }
+            uint64_t write_offset = fat32_cluster_to_offset(mount, new_cluster);
+            fwrite(api, mount->mount_src, (char *)cleared, write_offset, cluster_size_bytes);
             free(api, cleared);
-            uint64_t cluster_offset_bytes = ((new_cluster - 2) * cluster_size_bytes);
-            uint64_t write_offset = cluster_offset_bytes + mount->data_start_sector * mount->bpb->bytes_per_sector;
-            fwrite(api, mount->mount_src, (char *)cleared, write_offset, PAGE_SIZE_BYTES);
             current_cluster = new_cluster;
         }
     }
@@ -1246,8 +1464,7 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
     
     if(offset & (cluster_size_bytes - 1)){
         uint32_t offset_in_cluster = offset & (cluster_size_bytes - 1);
-        uint64_t cluster_offset_bytes = ((current_cluster - 2) * cluster_size_bytes);
-        uint64_t write_offset = cluster_offset_bytes + mount->data_start_sector * mount->bpb->bytes_per_sector;
+        uint64_t write_offset = fat32_cluster_to_offset(mount, current_cluster);
         fwrite(api, mount->mount_src, buffer, write_offset + offset_in_cluster, ((cluster_size_bytes - offset_in_cluster) > count ? count : cluster_size_bytes - offset_in_cluster));
         if((cluster_size_bytes - offset_in_cluster) > count){
             return count;
@@ -1262,8 +1479,7 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
     uint32_t i = 0;
     while(remaining_count > 0){
         // api(MODULE_API_PRINT, MODULE_NAME, "Cluster: %x\n", current_cluster);
-        uint64_t cluster_offset_bytes = ((current_cluster - 2) * cluster_size_bytes);
-        uint64_t write_offset = cluster_offset_bytes + mount->data_start_sector * mount->bpb->bytes_per_sector;
+        uint64_t write_offset = fat32_cluster_to_offset(mount, current_cluster);
         if((remaining_count < cluster_size_bytes)){
             fwrite(api, mount->mount_src, buffer + i * cluster_size_bytes, write_offset, remaining_count);
             remaining_count = 0;
@@ -1291,10 +1507,17 @@ int fat32_write(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
         }
         i++;
     }
+    
+    if(open_file->dirent_cluster == 0){
+        return count;
+    }
+    
     if((offset + count) > open_file_cache[file->offset]->size_bytes){
         open_file_cache[file->offset]->size_bytes = offset + count;
     }
-    dirent_writeback(file);
+    if(dirent_writeback(file) < 0){
+        return -1;
+    }
     return count;
 }
 
@@ -1306,15 +1529,15 @@ int fat32_read(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
     uint32_t cluster_size_bytes = (mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster);
 #ifdef __i386__
     // api(MODULE_API_PRINT, MODULE_NAME, "Test %x\n", udiv64(8, 2));
-    uint32_t clusters_until_start = udiv64(offset, cluster_size_bytes);
-    uint32_t clusters_to_read = udiv64(count + cluster_size_bytes - 1, cluster_size_bytes);
+    uint64_t clusters_until_start = udiv64(offset, cluster_size_bytes);
+    uint64_t clusters_to_read = udiv64(count + cluster_size_bytes - 1, cluster_size_bytes);
 #else
-    uint32_t clusters_until_start = offset / cluster_size_bytes;
-    uint32_t clusters_to_read = (count + cluster_size_bytes - 1)/ cluster_size_bytes;
+    uint64_t clusters_until_start = offset / cluster_size_bytes;
+    uint64_t clusters_to_read = (count + cluster_size_bytes - 1)/ cluster_size_bytes;
 #endif
     // api(MODULE_API_PRINT, MODULE_NAME, "File name: %s | First cluster: %x | Clusters until start: %x | Clusters to read: %x\n", open_file->filename, first_cluster, clusters_until_start, clusters_to_read);
     uint32_t current_cluster = first_cluster;
-    for(int i = 0; i < clusters_until_start; i++){
+    for(uint64_t i = 0; i < clusters_until_start; i++){
         // api(MODULE_API_PRINT, MODULE_NAME, "Getting cluster: %x\n", )
         current_cluster = fat32_get_next_cluster(current_cluster, open_file->mount_index);
         if(current_cluster >= FAT32_EOC_MIN){
@@ -1326,8 +1549,7 @@ int fat32_read(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
     
     if(offset & (cluster_size_bytes - 1)){
         uint32_t offset_in_cluster = offset & (cluster_size_bytes - 1);
-        uint64_t cluster_offset_bytes = ((current_cluster - 2) * cluster_size_bytes);
-        uint64_t read_offset = cluster_offset_bytes + mount->data_start_sector * mount->bpb->bytes_per_sector;
+        uint64_t read_offset = fat32_cluster_to_offset(mount, current_cluster);
         fread(api, mount->mount_src, buffer, read_offset + offset_in_cluster, ((cluster_size_bytes - offset_in_cluster) > count ? count : cluster_size_bytes - offset_in_cluster));
         if((cluster_size_bytes - offset_in_cluster) > count){
             return count;
@@ -1342,8 +1564,7 @@ int fat32_read(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
     // api(MODULE_API_PRINT, MODULE_NAME, "Starting on cluster: %x\n", current_cluster);
     uint32_t i = 0;
     while(remaining_count > 0){
-        uint64_t cluster_offset_bytes = ((current_cluster - 2) * cluster_size_bytes);
-        uint64_t read_offset = cluster_offset_bytes + mount->data_start_sector * mount->bpb->bytes_per_sector;
+        uint64_t read_offset = fat32_cluster_to_offset(mount, current_cluster);
         uint32_t offset_in_cluster = 0;
         // api(MODULE_API_PRINT, MODULE_NAME, "Reading cluster: %x, offset at %x\n", current_cluster, read_offset);
         if((remaining_count < cluster_size_bytes)){
@@ -1365,8 +1586,25 @@ int fat32_read(vfile_t *file, void *buffer, uint64_t offset, uint64_t count){
     return count;
 }
 
+/*
+ * Flushes any pending dirty FAT cache or FSInfo state for the file's mount.
+ */
 void fat32_close(vfile_t *file){
-    
+    if(!file || !file->private){
+        return;
+    }
+    fat_open_file_t *open_file = (fat_open_file_t *)file->private;
+    if(open_file->mount_index >= MAX_MOUNT_COUNT){
+        return;
+    }
+    fat_mount_t *mount = &fat32_mounts[open_file->mount_index];
+    if(!mount->bpb){
+        return;
+    }
+    fat_mutex_lock(&mount->mutex);
+    fat32_flush_fat_cache_unlocked(mount);
+    fat32_flush_fsinfo_unlocked(mount);
+    fat_mutex_unlock(&mount->mutex);
 }
 
 uint32_t fat32_mount(vfile_t *dev_file, char *destination, uint32_t offset){
@@ -1375,12 +1613,30 @@ uint32_t fat32_mount(vfile_t *dev_file, char *destination, uint32_t offset){
     }
     
     char *bpb_buffer = malloc(api, 1);
+    if(!bpb_buffer){
+        return -1;
+    }
+    memclr(bpb_buffer, 512);
     fread(api, dev_file, bpb_buffer, offset, 512);
     
     fat32_bpb_t *bpb = bpb_buffer;
     
     // api(MODULE_API_PRINT, MODULE_NAME, "Sizeof struct: %d, sig: %x, boot sig: %x\n", sizeof(fat32_bpb_t), bpb->signature, bpb->bootable_sig);
-    if(!fat32_check_valid(bpb) && (bpb->sectors_small > 0)){
+    // Reject non-FAT, FAT12/FAT16, or malformed BPBs before dividing by BPB fields.
+    if(!fat32_check_valid(bpb) ||
+       bpb->bootable_sig != 0xAA55 ||
+       bpb->sectors_small > 0 ||
+       bpb->sectors_per_fat_16 != 0 ||
+       bpb->root_dir_entries != 0 ||
+       bpb->bytes_per_sector < 512 ||
+       bpb->bytes_per_sector > 4096 ||
+       (bpb->bytes_per_sector & (bpb->bytes_per_sector - 1)) != 0 ||
+       bpb->sectors_per_cluster == 0 ||
+       (bpb->sectors_per_cluster & (bpb->sectors_per_cluster - 1)) != 0 ||
+       bpb->reserved_sectors == 0 ||
+       bpb->fat_count == 0 ||
+       bpb->sectors_per_fat == 0 ||
+       (uint64_t)bpb->sector_count < (uint64_t)bpb->reserved_sectors + (uint64_t)bpb->fat_count * (uint64_t)bpb->sectors_per_fat + (uint64_t)bpb->sectors_per_cluster){
         api(MODULE_API_PRINT, MODULE_NAME, "Error: No valid BPB\n");
         free(api, bpb_buffer);
         return -1;
@@ -1408,9 +1664,9 @@ uint32_t fat32_mount(vfile_t *dev_file, char *destination, uint32_t offset){
     mount->fat_cache_size = 0;
     mount->fat_cache_start = 0;
     
-    uint32_t filesize = (bpb->sector_count - (bpb->reserved_sectors + bpb->fat_count * bpb->sectors_per_fat)) * bpb->bytes_per_sector;
+    uint64_t filesize = ((uint64_t)bpb->sector_count - ((uint64_t)bpb->reserved_sectors + (uint64_t)bpb->fat_count * bpb->sectors_per_fat)) * bpb->bytes_per_sector;
     
-    uint32_t fsinfo_offset = bpb->fsinfo_sector * bpb->bytes_per_sector;
+    uint64_t fsinfo_offset = (uint64_t)bpb->fsinfo_sector * bpb->bytes_per_sector;
     
     fsinfo_t *fsinfo = malloc(api, 1);
     fread(api, dev_file, fsinfo, fsinfo_offset, sizeof(fsinfo_t));
@@ -1485,12 +1741,8 @@ int32_t fat32_unmount(vfile_t *mountfile){
     fat_mount_t *mount = &fat32_mounts[index];
 
     fat_mutex_lock(&mount->mutex);
-    if(mount->fat_cache && mount->flags.cache_dirty){
-        uint32_t fat_start = mount->fat_start_sector * mount->mount_src->block_size_bytes;
-        uint32_t min_fat_index = mount->fat_cache_start;
-        fwrite(api, mount->mount_src, mount->fat_cache, fat_start + min_fat_index * sizeof(uint32_t), FAT_CACHE_SIZE_ENTRIES * sizeof(uint32_t));
-        mount->flags.cache_dirty = 0;
-    }
+    fat32_flush_fat_cache_unlocked(mount);
+    fat32_flush_fsinfo_unlocked(mount);
     if(mount->fat_cache){
         free(api, mount->fat_cache);
         mount->fat_cache = 0;

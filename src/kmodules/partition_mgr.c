@@ -24,37 +24,74 @@ pref_t *disk_references;
 fileops_t mount_fileops = {};
 
 
+/*
+ * Writes count bytes to a partition device at byte offset offset.
+ * Validates partition bounds in 64-bit arithmetic and forwards to the parent disk.
+ * Returns the number of bytes written, or 0 on error.
+ */
 int write_part(vfile_t *file_entry, void *buffer, uint64_t offset, uint64_t count){
-    const int SECTOR_SIZE_BYTES;
-    if(!file_entry || !buffer || !count){
+    if(!file_entry || !buffer || !count || !disk_references){
         return 0;
     }
     uint32_t parent_index = file_entry->id;
-    partent_t *partent = file_entry->private;
-    vfile_t *parent = disk_references[parent_index].parent;
-    //TODO: sector sizes
-    if(count + offset > partent->start_lba + partent->sector_count * 512){
+    if(parent_index >= MAX_REFERENCES){
         return 0;
     }
-    // disk_references[parent_index].parent->fileops->read()
-    parent->fileops->write(parent, buffer, offset + partent->start_lba * parent->block_size_bytes, count);
-    // parent->fileops->write(parent, buffer, offset + partent->start_lba * 512, count);
+
+    uint32_t lock_flags = spinlock_acquire(&partition_lock);
+    partent_t *partent = file_entry->private;
+    vfile_t *parent = disk_references[parent_index].parent;
+    if(!partent || !parent || !parent->fileops || !parent->fileops->write){
+        spinlock_release(&partition_lock, lock_flags);
+        return 0;
+    }
+    uint64_t block_size = parent->block_size_bytes ? (uint64_t)parent->block_size_bytes : 512ULL;
+    uint64_t start_lba = (uint64_t)partent->start_lba;
+    uint64_t sector_count = (uint64_t)partent->sector_count;
+    int (*write_fn)(struct virtual_file *, void *, uint64_t, uint64_t) = parent->fileops->write;
+    spinlock_release(&partition_lock, lock_flags);
+
+    uint64_t part_size_bytes = sector_count * block_size;
+    if(offset > part_size_bytes || count > part_size_bytes - offset){
+        return 0;
+    }
+    uint64_t disk_offset = offset + (start_lba * block_size);
+    return write_fn(parent, buffer, disk_offset, count);
 }
 
+/*
+ * Reads count bytes from a partition device at byte offset offset.
+ * Validates partition bounds in 64-bit arithmetic and forwards to the parent disk.
+ * Returns the number of bytes read, or 0 on error.
+ */
 int read_part(vfile_t *file_entry, void *buffer, uint64_t offset, uint64_t count){
-    const int SECTOR_SIZE_BYTES;
-    if(!file_entry || !buffer || !count){
+    if(!file_entry || !buffer || !count || !disk_references){
         return 0;
     }
     uint32_t parent_index = file_entry->id;
-    partent_t *partent = file_entry->private;
-    vfile_t *parent = disk_references[parent_index].parent;
-    if(count + offset > partent->start_lba + partent->sector_count * 512){
+    if(parent_index >= MAX_REFERENCES){
         return 0;
     }
-    // disk_references[parent_index].parent->fileops->read()
-    parent->fileops->read(parent, buffer, offset + partent->start_lba * parent->block_size_bytes, count);
-    // parent->fileops->read(parent, buffer, offset + partent->start_lba * parent, count);
+
+    uint32_t lock_flags = spinlock_acquire(&partition_lock);
+    partent_t *partent = file_entry->private;
+    vfile_t *parent = disk_references[parent_index].parent;
+    if(!partent || !parent || !parent->fileops || !parent->fileops->read){
+        spinlock_release(&partition_lock, lock_flags);
+        return 0;
+    }
+    uint64_t block_size = parent->block_size_bytes ? (uint64_t)parent->block_size_bytes : 512ULL;
+    uint64_t start_lba = (uint64_t)partent->start_lba;
+    uint64_t sector_count = (uint64_t)partent->sector_count;
+    int (*read_fn)(struct virtual_file *, void *, uint64_t, uint64_t) = parent->fileops->read;
+    spinlock_release(&partition_lock, lock_flags);
+
+    uint64_t part_size_bytes = sector_count * block_size;
+    if(offset > part_size_bytes || count > part_size_bytes - offset){
+        return 0;
+    }
+    uint64_t disk_offset = offset + (start_lba * block_size);
+    return read_fn(parent, buffer, disk_offset, count);
 }
 
 int detect_partitions(vfile_t *file, uint32_t index){

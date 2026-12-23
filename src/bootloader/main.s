@@ -649,6 +649,7 @@ read_file:
     call read_fat
     ; jmp $
     ; debug
+    and eax, 0x0fffffff
     cmp eax, 0x0ffffff8
     jae .exit_success
     
@@ -673,7 +674,7 @@ read_fat:
     ;esi: index
     ;return reg: eax
     push esi
-    shr esi, 12
+    shr esi, 10
     cmp esi, [loaded_fat_block]
     mov eax, [loaded_fat_block]
     
@@ -685,8 +686,7 @@ read_fat:
     
     .read:
         pop esi
-        and esi, 0xfff
-        
+        and esi, 0x3ff
         mov eax, [esi * 0x4 + file_table]
         
         ret
