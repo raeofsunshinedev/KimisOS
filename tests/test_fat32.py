@@ -987,9 +987,206 @@ static void test_general_fat32_behavior(void) {
     heap_verify_all_guards();
 }
 
+/* -------------------------------------------------------------------------
+ * Test 7: Issue #132 - FAT cache byte-offset (block_size_bytes == 0),
+ *         FAT1 clamping (< 64 KiB and partial last window), backup FAT2
+ *         sync, immediate write-through on dirty, FSInfo sync, fat32_close()
+ * ------------------------------------------------------------------------- */
+static void test_issue_132_fat_cache_and_flush(void) {
+    t_puts("  [7] Issue #132: block_size_bytes=0, FAT1 clamping, FAT2 + FSInfo write-through, partial window\n");
+
+    /* 7a. Small FAT (16 sectors = 8 KiB < 64 KiB) with 2 FAT copies and block_size_bytes == 0 */
+    const uint32_t small_spf = 16u; /* 8192 B = 2048 FAT entries */
+    const uint32_t small_fat_bytes = small_spf * SECTOR_SIZE;
+    const uint32_t fat1_off = RESERVED_SECTORS * SECTOR_SIZE;
+    const uint32_t fat2_off = (RESERVED_SECTORS + small_spf) * SECTOR_SIZE;
+    const uint32_t data_off = (RESERVED_SECTORS + 2u * small_spf) * SECTOR_SIZE;
+
+    g_spc = 8u; /* 4096 B clusters */
+    memclr((char *)disk_buf, sizeof(disk_buf));
+
+    fat32_bpb_t *bpb = (fat32_bpb_t *)disk_buf;
+    bpb->bytes_per_sector = SECTOR_SIZE;
+    bpb->sectors_per_cluster = 8;
+    bpb->reserved_sectors = RESERVED_SECTORS;
+    bpb->fat_count = 2;
+    bpb->sector_count = DISK_SIZE_BYTES / SECTOR_SIZE;
+    bpb->sectors_per_fat = small_spf;
+    bpb->root_dir_cluster = 2;
+    bpb->fsinfo_sector = 1;
+    bpb->signature = 0x29;
+    bpb->bootable_sig = 0xAA55;
+
+    fsinfo_t *fsi = (fsinfo_t *)(disk_buf + SECTOR_SIZE);
+    fsi->lead_sig = FAT32_FSINFO_LEAD_SIG;
+    fsi->sig2 = FAT32_FSINFO_SIG2;
+    fsi->first_free_cluster = 4;
+    fsi->last_free_cluster_count = 0xFFFFFFFFu;
+    fsi->trail_sig = FAT32_FSINFO_TRAIL_SIG;
+
+    uint32_t *fat1 = (uint32_t *)(disk_buf + fat1_off);
+    uint32_t *fat2 = (uint32_t *)(disk_buf + fat2_off);
+    fat1[0] = fat2[0] = 0x0FFFFFF8u;
+    fat1[1] = fat2[1] = FAT32_EOC;
+    fat1[2] = fat2[2] = FAT32_EOC; /* root dir */
+    fat1[3] = fat2[3] = FAT32_EOC; /* sentinel data cluster */
+
+    /* Fill sentinel cluster 3 with 0xD7 to catch any FAT overrun into data region. */
+    uint8_t *sentinel_c3 = disk_buf + data_off + 4096u;
+    for (uint32_t i = 0; i < 4096u; i++) {
+        sentinel_c3[i] = 0xD7u;
+    }
+
+    /* Save BPB snapshot to verify mount_src->block_size_bytes == 0 never touches BPB. */
+    uint8_t saved_bpb[512];
+    memcpy((char *)disk_buf, (char *)saved_bpb, 512);
+
+    memclr((char *)&disk_dev, sizeof(disk_dev));
+    disk_dev.block_size_bytes = 0; /* Simulates part_mgr partition node */
+    disk_dev.size = DISK_SIZE_BYTES;
+
+    reset_io_telemetry();
+    vfile_t *mnt = mount_formatted_disk("/mnt132");
+    fat_mount_t *fm = &fat32_mounts[mnt->id];
+
+    T_ASSERT(fm->fat_cache_size == small_fat_bytes / sizeof(uint32_t),
+             "#132 fat_cache_size must be clamped to small FAT1 entry count");
+    T_ASSERT(last_read_offset == fat1_off && last_read_count == small_fat_bytes,
+             "#132 recache read wrong offset or did not clamp to FAT1 bytes");
+    T_ASSERT(fat32_get_next_cluster(5000u, mnt->id) == FAT32_EOC,
+             "#132 OOB cluster lookup past FAT1 must return FAT32_EOC");
+    /* Re-populate window 0 and verify OOB did not leave cache broken. */
+    T_ASSERT(fat32_get_next_cluster(2u, mnt->id) == FAT32_EOC,
+             "#132 cluster 2 lookup after OOB failed");
+
+    uint32_t init_free = fm->last_free_cluster_count;
+    T_ASSERT(init_free > 10u && init_free != 0xFFFFFFFFu, "#132 initial free count invalid");
+
+    /* 7b. Direct root create (#129) + multi-cluster write: verify immediate write-through BEFORE unmount! */
+    vfile_t *f = fat32_create(mnt, "WT132.BIN", FS_FILE_ARCHIVE);
+    T_ASSERT(f != 0, "#132/#129 fat32_create in root failed");
+
+    for (uint32_t i = 0; i < 10000u; i++) {
+        io_buf[i] = (uint8_t)((i * 29u + 3u) & 0xFFu);
+    }
+    uint32_t live_before = heap_live_pages;
+    T_ASSERT(fat32_write(f, io_buf, 0, 10000u) == 10000, "#132 3-cluster write failed");
+    T_ASSERT(heap_live_pages == live_before, "#132 write-through leaked pages");
+    T_ASSERT(fm->flags.cache_dirty == 0 && fm->flags.fs_info_dirty == 0,
+             "#132 cache_dirty/fs_info_dirty must be 0 after write-through");
+
+    uint32_t c0 = ((fat_open_file_t *)f->private)->first_cluster;
+    T_ASSERT(c0 >= 4u, "#132 unexpected first cluster");
+    uint32_t c1 = fat1[c0];
+    uint32_t c2 = fat1[c1];
+    T_ASSERT(c1 >= 4u && c1 < FAT32_EOC_MIN, "#132 FAT1 cluster 0 link not flushed immediately");
+    T_ASSERT(c2 >= 4u && c2 < FAT32_EOC_MIN, "#132 FAT1 cluster 1 link not flushed immediately");
+    T_ASSERT(fat1[c2] == FAT32_EOC, "#132 FAT1 cluster 2 EOC not flushed immediately");
+    T_ASSERT(fat2[c0] == c1 && fat2[c1] == c2 && fat2[c2] == FAT32_EOC,
+             "#132 backup FAT2 was not updated identically to FAT1");
+    T_ASSERT(fsi->last_free_cluster_count == init_free - 3u,
+             "#132 on-disk FSInfo free count not decremented by 3");
+
+    /* Delete file and verify immediate write-through frees both FAT1, FAT2, and restores FSInfo! */
+    T_ASSERT(fat32_delete(mnt, "WT132.BIN") == 0, "#132 fat32_delete failed");
+    T_ASSERT(fat1[c0] == 0 && fat1[c1] == 0 && fat1[c2] == 0,
+             "#132 FAT1 freed entries not flushed immediately on delete");
+    T_ASSERT(fat2[c0] == 0 && fat2[c1] == 0 && fat2[c2] == 0,
+             "#132 backup FAT2 freed entries not flushed immediately on delete");
+    T_ASSERT(fsi->last_free_cluster_count == init_free,
+             "#132 on-disk FSInfo free count not restored after delete");
+    T_ASSERT(fsi->first_free_cluster <= c0,
+             "#132 on-disk FSInfo first_free_cluster hint not updated after delete");
+
+    /* 7c. Verify fat32_close() flushes manually dirtied cache/FSInfo with clamped byte count. */
+    fm->fat_cache[10] = FAT32_EOC;
+    fm->flags.cache_dirty = 1;
+    fm->last_free_cluster_count = init_free - 1u;
+    fm->flags.fs_info_dirty = 1;
+    reset_io_telemetry();
+    fat32_close(f);
+    T_ASSERT(fm->flags.cache_dirty == 0 && fm->flags.fs_info_dirty == 0,
+             "#132 fat32_close did not clear dirty flags");
+    T_ASSERT(fat1[10] == FAT32_EOC && fat2[10] == FAT32_EOC,
+             "#132 fat32_close did not flush to both FAT1 and FAT2");
+    T_ASSERT(fsi->last_free_cluster_count == init_free - 1u,
+             "#132 fat32_close did not flush FSInfo");
+
+    /* BPB and sentinel data cluster must be 100% intact. */
+    for (uint32_t i = 0; i < 512u; i++) {
+        T_ASSERT(disk_buf[i] == saved_bpb[i], "#132 BPB sector was corrupted!");
+    }
+    for (uint32_t i = 0; i < 4096u; i++) {
+        T_ASSERT(sentinel_c3[i] == 0xD7u, "#132 FAT flush overran into data cluster 3!");
+    }
+    T_ASSERT(fat32_unmount(mnt) == 0, "#132 unmount /mnt132 failed");
+
+    /* 7d. Multi-window FAT (140 sectors = 71680 B = 64 KiB + 6 KiB) partial final window clamp */
+    const uint32_t big_spf = 140u; /* 71680 B: window 0 = 65536 B, window 1 = 6144 B */
+    const uint32_t big_fat1_off = RESERVED_SECTORS * SECTOR_SIZE;
+    const uint32_t big_fat2_off = (RESERVED_SECTORS + big_spf) * SECTOR_SIZE;
+    const uint32_t big_data_off = (RESERVED_SECTORS + 2u * big_spf) * SECTOR_SIZE;
+
+    memclr((char *)disk_buf, sizeof(disk_buf));
+    bpb = (fat32_bpb_t *)disk_buf;
+    bpb->bytes_per_sector = SECTOR_SIZE;
+    bpb->sectors_per_cluster = 8;
+    bpb->reserved_sectors = RESERVED_SECTORS;
+    bpb->fat_count = 2;
+    bpb->sector_count = DISK_SIZE_BYTES / SECTOR_SIZE;
+    bpb->sectors_per_fat = big_spf;
+    bpb->root_dir_cluster = 2;
+    bpb->fsinfo_sector = 1;
+    bpb->signature = 0x29;
+    bpb->bootable_sig = 0xAA55;
+
+    fsi = (fsinfo_t *)(disk_buf + SECTOR_SIZE);
+    fsi->lead_sig = FAT32_FSINFO_LEAD_SIG;
+    fsi->sig2 = FAT32_FSINFO_SIG2;
+    fsi->first_free_cluster = 3;
+    fsi->last_free_cluster_count = 100;
+    fsi->trail_sig = FAT32_FSINFO_TRAIL_SIG;
+
+    uint32_t *bfat1 = (uint32_t *)(disk_buf + big_fat1_off);
+    uint32_t *bfat2 = (uint32_t *)(disk_buf + big_fat2_off);
+    bfat1[0] = bfat2[0] = 0x0FFFFFF8u;
+    bfat1[1] = bfat2[1] = FAT32_EOC;
+    bfat1[2] = bfat2[2] = FAT32_EOC;
+
+    uint8_t *after_fat2 = disk_buf + big_data_off;
+    for (uint32_t i = 0; i < 4096u; i++) {
+        after_fat2[i] = 0xE9u;
+    }
+
+    disk_dev.block_size_bytes = 0;
+    vfile_t *mnt2 = mount_formatted_disk("/mnt132w");
+    fat_mount_t *fm2 = &fat32_mounts[mnt2->id];
+
+    reset_io_telemetry();
+    T_ASSERT(fat32_get_next_cluster(16385u, mnt2->id) == 0, "#132 window-1 read failed");
+    T_ASSERT(last_read_offset == big_fat1_off + 65536u && last_read_count == 6144u,
+             "#132 partial final FAT window read was not clamped to 6144 B");
+    T_ASSERT(fm2->fat_cache_size == 1536u, "#132 window-1 fat_cache_size mismatch");
+
+    fat32_set_next_cluster(16385u, FAT32_EOC, mnt2->id);
+    T_ASSERT(bfat1[16385u] == FAT32_EOC && bfat2[16385u] == FAT32_EOC,
+             "#132 window-1 write-through did not update FAT1 and FAT2");
+
+    /* Force full-window flush of partial window 1 on unmount and verify exact 6144 B clamp. */
+    fm2->flags.cache_dirty = 1;
+    reset_io_telemetry();
+    T_ASSERT(fat32_unmount(mnt2) == 0, "#132 unmount /mnt132w failed");
+    T_ASSERT(io_write_calls == 2u && last_write_count == 6144u,
+             "#132 partial final FAT window flush wrote wrong size or copy count");
+    for (uint32_t i = 0; i < 4096u; i++) {
+        T_ASSERT(after_fat2[i] == 0xE9u, "#132 partial final window flush overran FAT2 into data!");
+    }
+    heap_verify_all_guards();
+}
+
 void test_main(void) {
     t_serial_init();
-    t_puts("TEST fat32: verifying issue #128 (dirent_writeback) and general FAT32 behavior\n");
+    t_puts("TEST fat32: verifying issue #128 (dirent_writeback), #132 (FAT cache/flush), and general FAT32 behavior\n");
 
     T_ASSERT((uintptr_t)_test_end < 0x00400000u,
              "test binary exceeds 4 MiB identity-mapped region in harness/boot.s");
@@ -1004,10 +1201,11 @@ void test_main(void) {
     test_writeback_errors_and_oom();
     test_writeback_64bit_offset();
     test_general_fat32_behavior();
+    test_issue_132_fat_cache_and_flush();
 
     t_printf("Summary: malloc_calls=%u free_calls=%u live_pages=%u\n",
              heap_malloc_calls, heap_free_calls, heap_live_pages);
-    t_pass("issue #128 dirent_writeback and general FAT32 checks passed");
+    t_pass("issue #128, #132, and general FAT32 checks passed");
 }
 '''
 
