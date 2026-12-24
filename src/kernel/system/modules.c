@@ -226,13 +226,22 @@ int module_load(vfile_t *file){
     }
     
     dirent_t stat = {0};
-    fstat(file, &stat);
+    if(fstat(file, &stat) < 0 || stat.size == 0){
+        return -1;
+    }
     
-    void *buffer = kmalloc((stat.size + PAGE_SIZE_BYTES - 1 / PAGE_SIZE_BYTES));
+    void *buffer = kmalloc((stat.size + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES);
+    
+    if(!buffer){
+        return -1;
+    }
     
     fread(file, buffer, 0, stat.size);
     
     module_start(buffer);
+    
+    kfree(buffer);
+    
     return 0;
 }
 

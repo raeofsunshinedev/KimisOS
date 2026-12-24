@@ -536,7 +536,7 @@ void *kmalloc_page_paddr(uint32_t paddr, uint32_t size_pgs){
     return 0;
 }
 void *kfree(void *vaddr){
-    if(heap_base != 0 && vaddr >= (void *)_start){
+    if(heap_base != 0 && vaddr >= (void *)&_start){
         heap_free(vaddr);
         return 0;
     }
