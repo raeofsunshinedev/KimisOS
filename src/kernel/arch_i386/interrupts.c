@@ -143,9 +143,9 @@ void *_isr_handler(cpu_registers_t *regs){
     printf("Error Code: %x\n", regs->pfa);
     if (regs->int_no == 14){
         volatile uint32_t cr2;
-        asm volatile("mov %%cr2, %%eax;mov %0, %%eax": "=r"(cr2));
+        asm volatile("mov %%cr2, %%eax;mov %%eax, %0": "=r"(cr2));
         volatile uint32_t pfa = cr2;
-        // printf("Address: %x\n", pfa);
+        printf("Address: %x\n", pfa);
         printf("Paddr and flags: %x, %x\n", get_paddr((void*)pfa), get_pflags((void*)pfa));
     }
     for(;;);

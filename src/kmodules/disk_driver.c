@@ -379,8 +379,117 @@ int write_disk(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
     return count;
 }
 
+/*
+ * Builds a PCI IDE Bus-Master PRDT for pages 4 KiB pages starting at ptr.
+ * Splits non-page-aligned head and tail fragments around the page-aligned loop,
+ * splits runs that cross 64 KiB physical boundaries, checks mappings and the
+ * 8192-entry PRDT limit, and marks EOT on the final entry.
+ * Returns the number of PRD entries written, or -1 on error.
+ */
+static int ata_build_prdt(PRD_T *prdt, const void *ptr, uint32_t pages){
+    const uint32_t MAX_PRDT_ENTRIES = (16u * PAGE_SIZE_BYTES) / sizeof(PRD_T);
+
+    if(!prdt || !ptr || pages == 0 || pages > (0xffffffffu / PAGE_SIZE_BYTES)){
+        return -1;
+    }
+
+    uint32_t paddr_offset = (uintptr_t)ptr & 0xfff;
+    uint32_t total_bytes = pages * PAGE_SIZE_BYTES;
+    if((paddr_offset & 1u) != 0 || (total_bytes - 1u) > (0xffffffffu - (uintptr_t)ptr)){
+        return -1;
+    }
+
+    uint32_t prdt_count = 0;
+    uintptr_t base_va = (uintptr_t)ptr & ~(uintptr_t)0xfff;
+    uint8_t *aligned_ptr = (uint8_t *)base_va;
+    uint32_t aligned_pages = pages;
+
+    // Emit the partial first page so the main loop walks page-aligned pages only.
+    if(paddr_offset != 0){
+        uintptr_t head_paddr = api(MODULE_API_PADDR, (void *)base_va);
+        if(!head_paddr){
+            return -1;
+        }
+        prdt[prdt_count].address = head_paddr + paddr_offset;
+        prdt[prdt_count].byte_count = PAGE_SIZE_BYTES - paddr_offset;
+        prdt[prdt_count].reserved = 0;
+        prdt_count++;
+        aligned_ptr = (uint8_t *)(base_va + PAGE_SIZE_BYTES);
+        aligned_pages = pages - 1;
+    }
+
+    for (uint32_t i = 0; i < aligned_pages;) {
+        //adjust for consecutive pages
+        uintptr_t paddr = api(MODULE_API_PADDR, aligned_ptr + (i << 12));
+        if(!paddr){
+            return -1;
+        }
+        uint32_t ccount = 1;
+        while((i + ccount) < aligned_pages && ccount < 16){
+            uintptr_t cur_paddr = api(MODULE_API_PADDR, aligned_ptr + ((i + ccount) << 12));
+            if(!cur_paddr || cur_paddr != paddr + (ccount * PAGE_SIZE_BYTES)){
+                break;
+            }
+            ccount++;
+            // api(MODULE_API_PRINT, MODULE_NAME, "Addr: %x\n", paddr + ((ccount + i) << 12));
+        }
+
+        uint32_t prd_offset = paddr & 0xffff;
+        uint32_t run_bytes = ccount * PAGE_SIZE_BYTES;
+        // api(MODULE_API_PRINT, MODULE_NAME, "Accrued consecutives: %x | Starting at: %x\n", ccount, paddr);
+        if(prd_offset + run_bytes > 0x10000){
+            if(prdt_count + 1 >= MAX_PRDT_ENTRIES){
+                return -1;
+            }
+            uint32_t bytes_to_boundary = 0x10000 - prd_offset;
+            uint32_t second_count = run_bytes - bytes_to_boundary;
+            // api(MODULE_API_PRINT, MODULE_NAME, "Bytes to boundary: %x | prd_offset: %x | Second count: %x | Total: %x\n", bytes_to_boundary, prd_offset, second_count, run_bytes);
+            prdt[prdt_count].address = paddr;
+            prdt[prdt_count].byte_count = bytes_to_boundary;
+            prdt[prdt_count].reserved = 0;
+            prdt_count++;
+            prdt[prdt_count].address = paddr + bytes_to_boundary;
+            prdt[prdt_count].byte_count = second_count;
+            // api(MODULE_API_PRINT, MODULE_NAME, "Entry 2:Starting at: %x | Count: %x\n", prdt[prdt_count].address, prdt[prdt_count].byte_count);
+        }
+        else{
+            if(prdt_count >= MAX_PRDT_ENTRIES){
+                return -1;
+            }
+            prdt[prdt_count].address = paddr;
+            prdt[prdt_count].byte_count = run_bytes;
+        }
+        // api(MODULE_API_PRINT, MODULE_NAME, "ADDR: %x, Count: %x", aligned_ptr + (i << 12), api(MODULE_API_PADDR, prdt));
+        prdt[prdt_count].reserved = 0;
+        i += (ccount);
+        if(i >= aligned_pages && paddr_offset == 0){
+            prdt[prdt_count].reserved = 0x8000;
+            // api(MODULE_API_PRINT, MODULE_NAME, "Reserved: %x\n", prdt[i].reserved);
+        }
+        prdt_count++;
+    }
+
+    // Emit the partial final page when ptr is not page-aligned.
+    if(paddr_offset != 0){
+        if(prdt_count >= MAX_PRDT_ENTRIES){
+            return -1;
+        }
+        uintptr_t tail_paddr = api(MODULE_API_PADDR, (void *)(base_va + total_bytes));
+        if(!tail_paddr){
+            return -1;
+        }
+        prdt[prdt_count].address = tail_paddr;
+        prdt[prdt_count].byte_count = paddr_offset;
+        prdt[prdt_count].reserved = 0x8000;
+        prdt_count++;
+    }
+
+    return (int)prdt_count;
+}
+
 int ata_write(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
-    if (count == 0) return -1;
+    if (!file || !ptr || count == 0 || file->id >= 32) return -1;
+    if (count > (0xffffffffULL - (PAGE_SIZE_BYTES - 1ULL))) return -1;
     drive_t drive = drives[file->id];
     uint16_t io_base = drive.BARs[0] &0xfffe;
     uint16_t ctrl_base = drive.BARs[1] &0xfffe;
@@ -390,63 +499,21 @@ int ata_write(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
     // puts(api, MODULE_NAME, "Postlock\n");
     
     PRD_T *prdt = drive.PRDT;
+    uint32_t prdt_paddr = prdt ? api(MODULE_API_PADDR, prdt) : 0;
     // api(MODULE_API_PRINT, MODULE_NAME, "%x, %x, %x, %x\n", io_base, ctrl_base, bm_base, api(MODULE_API_PADDR, prdt));
-    uint32_t pages = (count + 4095) / 4096;
+    uint32_t pages = (uint32_t)((count + 4095ULL) / 4096ULL);
     
     // api(MODULE_API_PRINT, MODULE_NAME, "pid: %x, index: %x\n", transferring_pid, transferring_disk_index);
     // while(transferring_disk_index != -1);
     uint32_t sector_count = pages*8;
     // api(MODULE_API_PRINT, MODULE_NAME, "pages: %x, scount: %x\n", pages, sector_count);
-    if (sector_count == 0) return -1;
-        
-    uint32_t prdt_count = 0;
-    uint32_t boundary_page = 0;
-    for (uint32_t i = 0; i < pages;) {
-        //adjust for consecutive pages
-        uint32_t paddr_offset = (uintptr_t)ptr & 0xfff;
-        uintptr_t paddr = api(MODULE_API_PADDR, ptr + (i << 12));
-        uint32_t ccount = 0;
-        while((i + ccount) < pages && api(MODULE_API_PADDR, ptr + ((i + ccount) << 12)) == paddr + (ccount * PAGE_SIZE_BYTES) && ccount < 16){
-            uintptr_t next_paddr = api(MODULE_API_PADDR, ptr + ((i + ccount + 1) << 12)) + paddr_offset;
-            ccount++;
-            if((next_paddr & 0xffff) + PAGE_SIZE_BYTES >= 0x10000){
-                // puts(api, MODULE_NAME, "Crosses 64k boundary!\n");
-                boundary_page = ccount;
-            }
-            // api(MODULE_API_PRINT, MODULE_NAME, "Addr: %x\n", paddr + ((ccount + i) << 12));
-        }
-        
-        
-        prdt[prdt_count].address = api(MODULE_API_PADDR, ptr + (i << 12)) + paddr_offset;
-        // api(MODULE_API_PRINT, MODULE_NAME, "Accrued consecutives: %x | Starting at: %x\n", ccount, prdt[prdt_count].address);
-        uintptr_t new_paddr = api(MODULE_API_PADDR, ptr + ((i + ccount - 1) << 12));
-        if(((new_paddr + paddr_offset)& 0xffff) + PAGE_SIZE_BYTES >= 0x10000 || boundary_page){
-            uint32_t prd_offset = (paddr & 0xffff) + paddr_offset;
-            uint32_t bytes_to_boundary = 0x10000 - prd_offset;
-            uint32_t second_count = (ccount * PAGE_SIZE_BYTES) - bytes_to_boundary;
-            // api(MODULE_API_PRINT, MODULE_NAME, "Bytes to boundary: %x | prd_offset: %x | Second count: %x | Total: %x\n", bytes_to_boundary, prd_offset, second_count, ccount * PAGE_SIZE_BYTES);
-            prdt[prdt_count].byte_count = bytes_to_boundary;
-            prdt[prdt_count].reserved = 0;
-            prdt_count++;
-            prdt[prdt_count].address = paddr + paddr_offset + bytes_to_boundary; 
-            prdt[prdt_count].byte_count = second_count;
-            // api(MODULE_API_PRINT, MODULE_NAME, "Entry 2:Starting at: %x | Count: %x\n", prdt[prdt_count].address, prdt[prdt_count].byte_count);
-        }
-        else{
-            prdt[prdt_count].byte_count = PAGE_SIZE_BYTES * ccount;
-        }
-        // api(MODULE_API_PRINT, MODULE_NAME, "ADDR: %x, Count: %x", ptr + (i << 12), api(MODULE_API_PADDR, prdt));
-        prdt[prdt_count].reserved = 0;
-        i += (ccount);
-        if(i >= pages - 1){
-            prdt[prdt_count].reserved = 0x8000;
-            // api(MODULE_API_PRINT, MODULE_NAME, "Reserved: %x\n", prdt[i].reserved);
-        }
-        prdt_count++;
+    if (!prdt || !prdt_paddr || sector_count == 0 || ata_build_prdt(prdt, ptr, pages) < 0){
+        primary_ata_locked = 0;
+        return -1;
     }
     outb(ctrl_base, 0x00);
     outb(bm_base + 2, 0x06);
-    outl(bm_base + 4, api(MODULE_API_PADDR, prdt));
+    outl(bm_base + 4, prdt_paddr);
     uint32_t test = inl(bm_base + 4);
     // api(MODULE_API_PRINT, MODULE_NAME, "PRDT (Read back from busmaster): %x\n", test);
     outb(bm_base, 0x08);
@@ -511,7 +578,8 @@ int ata_write(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
 uint32_t int_tsc = 0;
 
 int ata_read(vfile_t *file, uint8_t *ptr, uint64_t offset, uint64_t count) {
-    if (count == 0) return -1;
+    if (!file || !ptr || count == 0 || file->id >= 32) return -1;
+    if (count > (0xffffffffULL - (PAGE_SIZE_BYTES - 1ULL))) return -1;
     
     uint32_t start_tsc = __rdtsc();
     
@@ -523,63 +591,21 @@ int ata_read(vfile_t *file, uint8_t *ptr, uint64_t offset, uint64_t count) {
     ata_acquire_primary_lock();
     
     PRD_T *prdt = drive.PRDT;
+    uint32_t prdt_paddr = prdt ? api(MODULE_API_PADDR, prdt) : 0;
     // api(MODULE_API_PRINT, MODULE_NAME, "%x, %x, %x, %x\n", io_base, ctrl_base, bm_base, api(MODULE_API_PADDR, prdt));
-    uint32_t pages = (count + 4095) / 4096;
+    uint32_t pages = (uint32_t)((count + 4095ULL) / 4096ULL);
     
     // api(MODULE_API_PRINT, MODULE_NAME, "pid: %x, index: %x\n", transferring_pid, transferring_disk_index);
     // while(transferring_disk_index != -1);
     uint32_t sector_count = pages*8;
     // api(MODULE_API_PRINT, MODULE_NAME, "pages: %x, scount: %x\n", pages, sector_count);
-    if (sector_count == 0) return -1;
-    
-    uint32_t prdt_count = 0;
-    uint32_t boundary_page = 0;
-    for (uint32_t i = 0; i < pages;) {
-        //adjust for consecutive pages
-        uint32_t paddr_offset = (uintptr_t)ptr & 0xfff;
-        uintptr_t paddr = api(MODULE_API_PADDR, ptr + (i << 12));
-        uint32_t ccount = 0;
-        while((i + ccount) < pages && api(MODULE_API_PADDR, ptr + ((i + ccount) << 12)) == paddr + (ccount * PAGE_SIZE_BYTES) && ccount < 16){
-            uintptr_t next_paddr = api(MODULE_API_PADDR, ptr + ((i + ccount + 1) << 12)) + paddr_offset;
-            ccount++;
-            if((next_paddr & 0xffff) + PAGE_SIZE_BYTES >= 0x10000){
-                // puts(api, MODULE_NAME, "Crosses 64k boundary!\n");
-                boundary_page = ccount;
-            }
-            // api(MODULE_API_PRINT, MODULE_NAME, "Addr: %x\n", paddr + ((ccount + i) << 12));
-        }
-        
-        
-        prdt[prdt_count].address = api(MODULE_API_PADDR, ptr + (i << 12)) + paddr_offset;
-        // api(MODULE_API_PRINT, MODULE_NAME, "Accrued consecutives: %x | Starting at: %x\n", ccount, prdt[prdt_count].address);
-        uintptr_t new_paddr = api(MODULE_API_PADDR, ptr + ((i + ccount - 1) << 12));
-        if(((new_paddr + paddr_offset)& 0xffff) + PAGE_SIZE_BYTES >= 0x10000 || boundary_page){
-            uint32_t prd_offset = (paddr & 0xffff) + paddr_offset;
-            uint32_t bytes_to_boundary = 0x10000 - prd_offset;
-            uint32_t second_count = (ccount * PAGE_SIZE_BYTES) - bytes_to_boundary;
-            // api(MODULE_API_PRINT, MODULE_NAME, "Bytes to boundary: %x | prd_offset: %x | Second count: %x | Total: %x\n", bytes_to_boundary, prd_offset, second_count, ccount * PAGE_SIZE_BYTES);
-            prdt[prdt_count].byte_count = bytes_to_boundary;
-            prdt[prdt_count].reserved = 0;
-            prdt_count++;
-            prdt[prdt_count].address = paddr + paddr_offset + bytes_to_boundary; 
-            prdt[prdt_count].byte_count = second_count;
-            // api(MODULE_API_PRINT, MODULE_NAME, "Entry 2:Starting at: %x | Count: %x\n", prdt[prdt_count].address, prdt[prdt_count].byte_count);
-        }
-        else{
-            prdt[prdt_count].byte_count = PAGE_SIZE_BYTES * ccount;
-        }
-        // api(MODULE_API_PRINT, MODULE_NAME, "ADDR: %x, Count: %x", ptr + (i << 12), api(MODULE_API_PADDR, prdt));
-        prdt[prdt_count].reserved = 0;
-        i += (ccount);
-        if(i >= pages - 1){
-            prdt[prdt_count].reserved = 0x8000;
-            // api(MODULE_API_PRINT, MODULE_NAME, "Reserved: %x\n", prdt[i].reserved);
-        }
-        prdt_count++;
+    if (!prdt || !prdt_paddr || sector_count == 0 || ata_build_prdt(prdt, ptr, pages) < 0){
+        primary_ata_locked = 0;
+        return -1;
     }
     outb(ctrl_base, 0x00);
     outb(bm_base + 2, 0x06);
-    outl(bm_base + 4, api(MODULE_API_PADDR, prdt));
+    outl(bm_base + 4, prdt_paddr);
     uint32_t test = inl(bm_base + 4);
     // api(MODULE_API_PRINT, MODULE_NAME, "PRDT (Read back from busmaster): %x\n", test);
     outb(bm_base, 0x08);
