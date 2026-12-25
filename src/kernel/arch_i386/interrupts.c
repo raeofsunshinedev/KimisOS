@@ -128,7 +128,7 @@ void *_isr_handler(cpu_registers_t *regs){
     printf("ISR: #%s On pid: %d\n", isr_error_strings[regs->int_no], get_current_pid());
     if(regs->int_no != 0xa && regs->int_no != 0x8){
         uint32_t old_pid = get_current_pid();
-        kill(get_current_pid());
+        kill(get_current_pid(), -1);
         regs = schedule(regs);
         uint32_t new_pid = get_current_pid();
         

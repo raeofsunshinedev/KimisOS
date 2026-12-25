@@ -578,28 +578,47 @@ fat_dirent_t *fat32_search_dir(char *path, fat_dirent_t *dir_data, uint32_t entr
 
 static fat_dirent_t *fat32_read_dir_chain(uint32_t start_cluster, uint32_t mount_index, uint32_t *out_clusters);
 
+/*
+ * Resolves a FAT32 path relative to parent, starting traversal from
+ * parent->private->first_cluster when available (or root_dir_cluster otherwise).
+ * Returns a newly allocated fat_open_file_t on success, or NULL if not found.
+ */
 fat_open_file_t *resolve_path(char *path, vfile_t *parent){
     const uint32_t MAX_TOKENS = PAGE_SIZE_BYTES/4;
     //resolve path and get cluster
-    if(!parent){
+    if(!parent || parent->id >= MAX_MOUNT_COUNT || !fat32_mounts[parent->id].bpb){
         return 0;
     }
     if(!path || path[0] == 0){
         // api(MODULE_API_PRINT, MODULE_NAME, "Parent name: %s\n", parent->name);
         return 0;
     }
+    fat_mount_t const *mount = &fat32_mounts[parent->id];
+    uint32_t initial_cluster = mount->bpb->root_dir_cluster;
+    if(parent->private){
+        fat_open_file_t *parent_of = (fat_open_file_t *)parent->private;
+        if(parent_of->first_cluster >= 2 && parent_of->first_cluster < FAT32_EOC_MIN){
+            initial_cluster = parent_of->first_cluster;
+        }
+        else if(parent_of->dirent_cluster != 0){
+            // Empty subdirectory with no allocated cluster cannot contain children.
+            return 0;
+        }
+    }
+
     uint32_t path_index = 0;
     // api(MODULE_API_PRINT, MODULE_NAME, "Path: %s\n", pathname);
     
-    char *pathname = malloc(api, 1);
-    if(!pathname){
+    char *pathname_buf = malloc(api, 1);
+    if(!pathname_buf){
         return 0;
     }
-    strcpy(path, pathname);
+    strcpy(path, pathname_buf);
+    char *pathname = pathname_buf;
     if(pathname[0] == '/') pathname++;
     char **path_tokens = malloc(api, 1);
     if(!path_tokens){
-        free(api, pathname);
+        free(api, pathname_buf);
         return 0;
     }
     uint32_t pathname_entries = 0;
@@ -620,18 +639,19 @@ fat_open_file_t *resolve_path(char *path, vfile_t *parent){
     if (pathname_entries < MAX_TOKENS) {
         path_tokens[pathname_entries++] = pathtok;
     }
-    fat_dirent_t last_parent_dir = {0};
     fat_dirent_t parent_dir = {0};
     uint32_t dirent_index = 0;
-    fat_mount_t const* mount = &fat32_mounts[parent->id];
+    uint32_t search_cluster = initial_cluster;
+    uint32_t found_dir_cluster = initial_cluster;
     uint32_t cluster_size_bytes = mount->bpb->sectors_per_cluster * mount->bpb->bytes_per_sector;
     for(uint32_t i = 0; i < pathname_entries; i++){
+        if(search_cluster < 2 || search_cluster >= FAT32_EOC_MIN){
+            err_in_search = 1;
+            break;
+        }
         // Size dir_data to the actual directory cluster chain length.
-        uint32_t start_cluster = parent_dir.name[0]
-            ? (((uint32_t)parent_dir.cluster_high << 16) | parent_dir.cluster_low)
-            : mount->bpb->root_dir_cluster;
         uint32_t cluster_count = 0;
-        fat_dirent_t *dir_data = fat32_read_dir_chain(start_cluster, parent->id, &cluster_count);
+        fat_dirent_t *dir_data = fat32_read_dir_chain(search_cluster, parent->id, &cluster_count);
         if(!dir_data || cluster_count == 0){
             if(dir_data){
                 free(api, dir_data);
@@ -647,13 +667,14 @@ fat_open_file_t *resolve_path(char *path, vfile_t *parent){
             err_in_search = 1;
             break;
         }
-        last_parent_dir = parent_dir;
+        found_dir_cluster = search_cluster;
         parent_dir = *result;
+        search_cluster = ((uint32_t)parent_dir.cluster_high << 16) | parent_dir.cluster_low;
         free(api, dir_data);
     }
     //check if a reference is open
     //return reference
-    free(api, pathname);
+    free(api, pathname_buf);
     free(api, path_tokens);
     if(err_in_search){
         return 0;
@@ -666,15 +687,9 @@ fat_open_file_t *resolve_path(char *path, vfile_t *parent){
     uint32_t copy_count = path_length >= 100 ? 100 : path_length;
     memcpy(path, returnable->filename, copy_count);
     
-    returnable->first_cluster = (uint32_t)(parent_dir.cluster_high << 16) | parent_dir.cluster_low;
-    if(!last_parent_dir.name[0]){
-        returnable->dirent_cluster = mount->bpb->root_dir_cluster;
-        returnable->dirent_offset = dirent_index;
-    }
-    else{
-        returnable->dirent_cluster = ((uint32_t)(last_parent_dir.cluster_high << 16) | last_parent_dir.cluster_low);
-        returnable->dirent_offset = dirent_index;
-    }
+    returnable->first_cluster = ((uint32_t)parent_dir.cluster_high << 16) | parent_dir.cluster_low;
+    returnable->dirent_cluster = found_dir_cluster;
+    returnable->dirent_offset = dirent_index;
     returnable->file_flags = parent_dir.flags;
     returnable->mount_index = parent->id;
     returnable->size_bytes = parent_dir.size;
@@ -690,18 +705,31 @@ vfile_t *fat32_open(char *path, vfile_t *parent){
     // api(MODULE_API_PRINT, MODULE_NAME, "Path to open: %s\n", path);
     fat_open_file_t *file = resolve_path(path, parent);
     if(!file){
-        if(!path[0]){
+        if(path && !path[0]){
+            if(!parent || parent->id >= MAX_MOUNT_COUNT || !fat32_mounts[parent->id].bpb){
+                return 0;
+            }
             file = malloc(api, 1);
-            file->file_flags = parent->flags;
-            file->dirent_cluster = 0;
-            file->dirent_offset = 0;
-            strcpy(parent->name, file->filename);
-            file->mount_index = parent->id;
-            fat_mount_t mount = fat32_mounts[parent->id];
-            file->refcount = 1;
-            file->first_cluster = mount.bpb->root_dir_cluster;
-            file->size_clusters = -1;
-            file->size_bytes = 0;
+            if(!file){
+                return 0;
+            }
+            if(parent->private){
+                // Keep the parent directory's cluster and metadata instead of resetting to root.
+                memcpy((char *)parent->private, (char *)file, sizeof(fat_open_file_t));
+                file->refcount = 1;
+            }
+            else{
+                file->file_flags = parent->flags;
+                file->dirent_cluster = 0;
+                file->dirent_offset = 0;
+                strcpy(parent->name, file->filename);
+                file->mount_index = parent->id;
+                fat_mount_t mount = fat32_mounts[parent->id];
+                file->refcount = 1;
+                file->first_cluster = mount.bpb->root_dir_cluster;
+                file->size_clusters = -1;
+                file->size_bytes = 0;
+            }
         }else{
             puts(api, MODULE_NAME, "Error: File not found\n");
             return 0;

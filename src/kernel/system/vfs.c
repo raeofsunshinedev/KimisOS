@@ -49,7 +49,12 @@ vfile_t *vfcreate(vfile_t *parent_dir, char *relpath, FS_FILE_FLAGS flags){
     name[name_index] = 0;
     
     if(name_index >= name_length){//if there is no other directory
-        new_file = parent_dir->fileops->create(parent_dir, name, flags);
+        if(parent_dir && parent_dir->fileops && parent_dir->fileops->create){
+            new_file = parent_dir->fileops->create(parent_dir, name, flags);
+        }
+        else{
+            new_file = 0;
+        }
     }
     else{
         vfile_t *new_parent = rfopen(name, parent_dir);

@@ -23,6 +23,10 @@ typedef struct{
     }flags;
     
     void **file_descriptors;
+    
+    char *cwd;
+    uint32_t cwd_len;
+    
     uint32_t max_descriptors;
     
     uint32_t waiting_on;
