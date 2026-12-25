@@ -616,6 +616,11 @@ fat_open_file_t *resolve_path(char *path, vfile_t *parent){
     strcpy(path, pathname_buf);
     char *pathname = pathname_buf;
     if(pathname[0] == '/') pathname++;
+    // Strip a single trailing '/' so directory paths resolve without an empty token.
+    uint32_t pathname_len = strlen(pathname);
+    if(pathname_len > 0 && pathname[pathname_len - 1] == '/'){
+        pathname[pathname_len - 1] = 0;
+    }
     char **path_tokens = malloc(api, 1);
     if(!path_tokens){
         free(api, pathname_buf);

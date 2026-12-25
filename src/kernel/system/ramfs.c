@@ -55,6 +55,11 @@ vfile_t *resolve_path(char *pathname, vfile_t *start, uint32_t get_last_child){
         path++;
         current_path++;
     }
+    // Strip a single trailing '/' so directory paths resolve without an empty token.
+    uint32_t path_len = strlen(path);
+    if(path_len > 0 && path[path_len - 1] == '/'){
+        path[path_len - 1] = 0;
+    }
     char **path_tokens = kmalloc(1);
     uint32_t pathname_entries = 0;
     char *pathtok = path;
