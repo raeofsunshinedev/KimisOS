@@ -126,16 +126,19 @@ char *isr_error_strings[] = {"DE", "DB", "NMI", "BP", "OF", "BR", "UD", "NM", "D
 
 void *_isr_handler(cpu_registers_t *regs){
     printf("ISR: #%s On pid: %d\n", isr_error_strings[regs->int_no], get_current_pid());
-    // if(regs->int_no != 0xa && regs->int_no != 0x8){
-    //     uint32_t old_pid = get_current_pid();
-    //     kill(get_current_pid());
-    //     regs = schedule(regs);
-    //     uint32_t new_pid = get_current_pid();
+    if(regs->int_no != 0xa && regs->int_no != 0x8){
+        uint32_t old_pid = get_current_pid();
+        kill(get_current_pid());
+        regs = schedule(regs);
+        uint32_t new_pid = get_current_pid();
         
-    //     for(;;);
-    //     reset_tss_stack(get_pid_esp0(get_current_pid()));
-    //     return regs;
-    // }
+        // for(;;);
+        void *esp0 = get_pid_esp0(get_current_pid());
+        if(esp0 && (uintptr_t)esp0 >= 0xc0000000u){
+            reset_tss_stack(esp0);
+        }
+        return regs;
+    }
     printf("Kernel Panic!\n");
     printf("EAX: %x EBX: %x ECX: %x EDX: %x\n", regs->eax, regs->ebx, regs->ecx, regs->edx);
     printf("ESI: %x EDI: %x ESP: %x EBP: %x\n", regs->esi, regs->edi, regs->esp, regs->ebp);
