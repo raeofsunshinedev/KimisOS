@@ -22,16 +22,16 @@ void pid0(){
     for(;;);
 }
 
-void testthread(){
-    // volatile uint32_t i = 0;
-    // asm("cli");
-    // for(;;) i++;
-    // while(1){
-    //     if(i % 1000 != 0) continue;
-    //     printf("Test Thread on iteration: %x\n", i++);
-    // }
-    for(;;);
-}
+// void testthread(){
+//     // volatile uint32_t i = 0;
+//     // asm("cli");
+//     // for(;;) i++;
+//     // while(1){
+//     //     if(i % 1000 != 0) continue;
+//     //     printf("Test Thread on iteration: %x\n", i++);
+//     // }
+//     for(;;);
+// }
 
 void sysinit(){
     mlog("KERNEL", "PID 1 Started\n", MLOG_PRINT);
@@ -42,16 +42,7 @@ void sysinit(){
     
     
     tss_init(6);//set up that way in the bootloader.
-    thread_start(testthread);
-    
-    char *trpath = "me/help//";
-    char *trcwd = "/guh/buh/wuh";
-    
-    char *result = resolve_relpath(trpath, trcwd);
-    
-    if(result){
-        printf("Result: %s\n", result);
-    }
+    // thread_start(testthread);
     
     vfile_t *initrc = fopen("/boot/initrc.conf");
     printf("\033[1;31mHello, World, from my OS!\033[0m\n");
