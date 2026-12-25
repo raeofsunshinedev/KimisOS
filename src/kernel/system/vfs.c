@@ -19,6 +19,114 @@ void vfs_init(){
     spinlock_init(&vfs_lock);
 }
 
+//Resolves "." and ".." symbols, and concatenates path with cwd.
+//char *cwd MUST be a path resolving to a directory
+//Allocates memory, caller is responsible for freeing.
+char *resolve_relpath(char *restrict relpath, char *restrict cwd){
+    
+    if(!relpath || !cwd){
+        return 0;
+    }
+    
+    uint32_t max_size = strlen(relpath) + strlen(cwd) + 2;
+    uint32_t max_size_pages = (max_size + PAGE_SIZE_BYTES - 1)/PAGE_SIZE_BYTES;
+    
+    char *final = kmalloc(max_size_pages);
+    if(!final){
+        return 0;
+    }
+    
+    char *tmppath = kmalloc(max_size_pages + 1);
+    if(!tmppath){
+        kfree(final);
+        return 0;
+    }
+    
+    uint32_t j = 0;
+    
+    if(relpath[0] == '/' || !strlen(cwd)){
+        tmppath[0] = '/';
+        tmppath[1] = 0;
+        relpath++;
+        j = 1;
+    }
+    else{
+        strcpy(cwd, tmppath);
+        j = strlen(cwd);
+    }
+    
+    uint32_t i = 0;
+    
+    while(relpath[i]){
+        
+        while(relpath[i] == '/'){
+            i++;
+            if(relpath[i] == 0){
+                break;
+            }
+        }
+        
+        if(relpath[i] == '.' && (relpath[i+1] == '/' || relpath[i+1] == 0)){
+            if(relpath[i + 1] != 0){
+                i += 2;
+            }else{
+                i += 1;
+            }
+            continue;
+        }
+        else if(relpath[i] == '.' && relpath[i+1] == '.' && (relpath[i+2] == '/' || relpath[i+2] == 0)){
+            if(relpath[i+2] != 0){
+                i += 3;
+            }else{
+                i += 2;
+            }
+            if(j != 1) j--;
+            while(j > 1 && (tmppath[j-1] != '/')){
+                j--;
+            }
+            // printf("%s\n", relpath + i);
+            continue;
+        }
+        else{
+            if(tmppath[j-1] != '/'){
+                tmppath[j] = '/';
+                j++;
+                tmppath[j] = 0;
+            }
+            
+            uint32_t old_j = j;
+            uint32_t old_i = i;
+            
+            while(relpath[i] && relpath[i] != '/'){
+                // printf("%c", relpath[i]);
+                tmppath[j] = relpath[i];
+                i++;
+                j++;
+            }
+            
+            if(relpath[i] == 0){
+                // printf("Found End\n");
+                tmppath[old_j] = 0;
+                j = old_j;
+                i = old_i;
+                break;
+            }
+            
+            // printf("\n");
+            tmppath[j] = '/';
+            j++;
+            tmppath[j] = 0;
+        }
+        i++;
+    }
+    
+    memcpy(tmppath, final, j);
+    strcpy(relpath + i, final + j);
+    
+    kfree(tmppath);
+    return final;
+}
+
 vfile_t *fcreate(char *path, FS_FILE_FLAGS flags){
     // return 0;
     uint32_t lock_flags = spinlock_acquire(&vfs_lock);

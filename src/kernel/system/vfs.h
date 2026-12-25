@@ -67,6 +67,8 @@ int fread(vfile_t *file_entry, void *byte_array, uint64_t offset, uint64_t count
 int readdir(vfile_t *file, dirent_t *buffer, uint32_t offset, uint32_t count);
 int fstat(vfile_t *file, dirent_t *out);
 
+char *resolve_relpath(char *restrict relpath, char *restrict cwd);
+
 vfile_t *vfcreate(vfile_t *parent, char *relpath, FS_FILE_FLAGS flags);
 vfile_t *rfopen(char *name, vfile_t *dir);
 vfile_t *fclose(vfile_t *);

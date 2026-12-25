@@ -44,12 +44,21 @@ void sysinit(){
     tss_init(6);//set up that way in the bootloader.
     // thread_start(testthread);
     
+    char *trpath = "me/help//";
+    char *trcwd = "/guh/buh/wuh";
+    
+    char *result = resolve_relpath(trpath, trcwd);
+    
+    if(result){
+        printf("Result: %s\n", result);
+    }
+    
     vfile_t *initrc = fopen("/boot/initrc.conf");
     printf("\033[1;31mHello, World, from my OS!\033[0m\n");
     // mlog("RAE", "\033[1;32mDid you remember to migrate your modules to the new API?\033[0m\n", MLOG_PRINT);
     if(initrc){
         mlog("KERNEL", "Found initrc\n", MLOG_PRINT);
-        initrc_read(initrc);
+        // initrc_read(initrc);
     }
     else{
         mlog("KERNEL", "ERROR: Initrc could not be located!\n", MLOG_PRINT);
