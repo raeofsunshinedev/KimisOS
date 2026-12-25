@@ -17,11 +17,11 @@ _start:
     mov eax, 4
     int 0x80
     
-    mov eax, 10
-    mov ebx, 1000
-    int 0x80
+    ; mov eax, 10
+    ; mov ebx, 1000
+    ; int 0x80
     
-    mov [eax], 0x55aa
+    ; mov [eax], 0x55aa
     
     mov ebx, eax
     mov eax, 0
