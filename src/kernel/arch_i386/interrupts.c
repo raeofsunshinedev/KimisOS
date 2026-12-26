@@ -154,6 +154,35 @@ void *_isr_handler(cpu_registers_t *regs){
     for(;;);
 }
 
+/*
+ * Validates that a userspace argv array and each of its string pointers lie
+ * within mapped user virtual memory. Returns 1 if valid (or argc == 0), else 0.
+ */
+static uint8_t validate_user_argv(uint32_t user_argv, uint32_t argc){
+    if(argc == 0){
+        return 1;
+    }
+    if(argc > 16384 || user_argv < 0x400000 || user_argv > 0xc0000000 || !get_paddr((void *)user_argv)){
+        return 0;
+    }
+
+    char **oldargv = (char **)user_argv;
+    for(uint32_t i = 0; i < argc; i++){
+        if((uint32_t)&oldargv[i] < 0x400000 ||
+           (uint32_t)&oldargv[i] + sizeof(char *) > 0xc0000000 ||
+           !get_paddr(&oldargv[i])){
+            return 0;
+        }
+        if((uint32_t)oldargv[i] < 0x400000 ||
+           (uint32_t)oldargv[i] >= 0xc0000000 ||
+           !get_paddr(oldargv[i])){
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 cpu_registers_t *syscall(cpu_registers_t *regs){
     volatile process_t *tproc;
     switch(regs->eax){
@@ -267,6 +296,9 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             }
             regs->eax = fstat(destfile, (void*)regs->ecx);
             break;
+        case KOS_INT_CHDIR:
+            
+            break;
         case KOS_INT_FORK:
             fork(regs);
             break;
@@ -275,11 +307,11 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
                 regs->eax = -1;
                 break;
             }
-            if(regs->ecx < 0x400000 || regs->ecx > 0xc0000000){
+            if(!validate_user_argv(regs->ecx, regs->edx)){
                 regs->eax = -1;
                 break;
             }
-            exec((void*)regs->ebx, (void*)regs->ecx, regs->edx);
+            regs->eax = exec((void*)regs->ebx, (char **)regs->ecx, regs->edx);
             break;
         case KOS_INT_KILL:
             tproc = get_process(regs->ebx);

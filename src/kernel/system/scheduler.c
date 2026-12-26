@@ -489,28 +489,81 @@ int exec(char *filename, char **argv, uint32_t argc){
     if(!filename){
         return -1;
     }
+    
+    uint32_t stack_top = 0xbfff0000u;
+    uint32_t stack_pages = 32;
+    uint32_t stack_base = stack_top - stack_pages * PAGE_SIZE_BYTES;
+    
+    //Copy argv strings into a temporary kernel buffer before switching CR3.
+    char *argv_buf = 0;
+    uint32_t total_str_bytes = 0;
+    uint32_t ptr_bytes = 0;
+    if(argv && argc > 0){
+        uint32_t max_arg_bytes = (stack_top - stack_base) / 2;
+        if(argc > (max_arg_bytes / sizeof(uint32_t)) - 2){
+            return -1;
+        }
 
+        for(uint32_t i = 0; i < argc; i++){
+            if(!argv[i]){
+                return -1;
+            }
+            uint32_t len = strlen(argv[i]) + 1;
+            if(len > max_arg_bytes || total_str_bytes > max_arg_bytes - len){
+                return -1;
+            }
+            total_str_bytes += len;
+        }
+
+        ptr_bytes = (argc + 2) * sizeof(uint32_t);
+        if(ptr_bytes > max_arg_bytes - total_str_bytes){
+            return -1;
+        }
+
+        uint32_t argv_pages = (total_str_bytes + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES;
+        argv_buf = kmalloc(argv_pages);
+        if(!argv_buf){
+            return -1;
+        }
+
+        char *dst = argv_buf;
+        for(uint32_t i = 0; i < argc; i++){
+            uint32_t len = strlen(argv[i]) + 1;
+            memcpy(argv[i], dst, len);
+            dst += len;
+        }
+    }
+    
     vfile_t *program = fopen(filename);
     if(!program){
+        if(argv_buf){
+            kfree(argv_buf);
+        }
         return -1;
     }
-
+    
     uint32_t old_pd = (uint32_t)processes[current_pid].page_dir;
     uint32_t old_cr3 = exec_read_cr3();
-
+    
     uint32_t new_pd = pm_alloc();
     if(!new_pd){
+        if(argv_buf){
+            kfree(argv_buf);
+        }
         fclose(program);
         return -1;
     }
-
+    
     uint32_t *new_pd_ptr = kmalloc_page_paddr(new_pd, 1);
     if(!new_pd_ptr){
+        if(argv_buf){
+            kfree(argv_buf);
+        }
         pm_free(new_pd);
         fclose(program);
         return -1;
     }
-
+    
     for(uint32_t i = 0; i < 1024; i++){
         new_pd_ptr[i] = 0;
     }
@@ -523,38 +576,73 @@ int exec(char *filename, char **argv, uint32_t argc){
     }
     new_pd_ptr[1023] = new_pd | PD_PRESENT | PD_USER_RW;
     unmap(new_pd_ptr);
-
+    
     uint32_t eflags = exec_irq_save();
     processes[current_pid].page_dir = (void *)new_pd;
     exec_write_cr3(new_pd);
     exec_irq_restore(eflags);
-
+    
     void (*entry)() = load_elf(program, PT_PRESENT);
     fclose(program);
-
+    
     uint32_t entry_addr = (uint32_t)entry;
     if(entry_addr < 0x00400000u || entry_addr >= 0xc0000000u){
+        if(argv_buf){
+            kfree(argv_buf);
+        }
         abort_new_pd(new_pd, old_pd, old_cr3);
         return -1;
     }
-
-    uint32_t stack_top = 0xbfff0000u;
-    uint32_t stack_pages = 32;
-    uint32_t stack_base = stack_top - stack_pages * PAGE_SIZE_BYTES;
+    
     for(uint32_t i = 0; i < stack_pages; i++){
         uint32_t page_va = stack_base + i * PAGE_SIZE_BYTES;
         if(get_pflags((void *)page_va) & PT_PRESENT){
+            if(argv_buf){
+                kfree(argv_buf);
+            }
             abort_new_pd(new_pd, old_pd, old_cr3);
             return -1;
         }
         uint32_t frame = pm_alloc();
         if(!frame){
+            if(argv_buf){
+                kfree(argv_buf);
+            }
             abort_new_pd(new_pd, old_pd, old_cr3);
             return -1;
         }
         map((void *)page_va, (void *)frame, PT_USER_RW | PT_USER | PT_PRESENT);
     }
-
+    
+    //Copy argc and argv onto the top of the new user stack
+    uint32_t user_esp = stack_top - 16u;
+    if(argv_buf){
+        uint32_t str_cursor = user_esp - total_str_bytes;
+        uint32_t array_base = (str_cursor - ptr_bytes) & ~0xFu;
+        
+        uint32_t *user_stack = (uint32_t *)array_base;
+        user_stack[0] = argc;
+        char *src = argv_buf;
+        for(uint32_t i = 0; i < argc; i++){
+            uint32_t len = strlen(src) + 1;
+            memcpy(src, (char *)str_cursor, len);
+            user_stack[1 + i] = str_cursor;
+            str_cursor += len;
+            src += len;
+        }
+        user_stack[1 + argc] = 0;
+        user_esp = array_base;
+        
+        kfree(argv_buf);
+        argv_buf = 0;
+    }
+    else{
+        user_esp = (user_esp - 2 * sizeof(uint32_t)) & ~0xFu;
+        uint32_t *user_stack = (uint32_t *)user_esp;
+        user_stack[0] = 0;
+        user_stack[1] = 0;
+    }
+    
     uint32_t kstack_pages = 8;
     void *esp0 = (void *)processes[current_pid].esp0;
     if(!is_valid_kernel_esp0(esp0, kstack_pages)){
@@ -582,16 +670,16 @@ int exec(char *filename, char **argv, uint32_t argc){
         }
         esp0 = (uint8_t *)kstack + kstack_pages * PAGE_SIZE_BYTES - 16u;
     }
-
+    
     processes[current_pid].esp0 = esp0;
-
+    
     if(old_pd != 0 && old_pd != 0x10000u && old_pd != new_pd && !is_pd_in_use(old_pd, current_pid)){
         if(free_user_space_in_pd(old_pd)){
             pm_free(old_pd);
         }
     }
     clear_in_interrupt();
-    jump_usermode((void *)(stack_top - 16u), entry);
+    jump_usermode((void *)user_esp, entry);
     return 0;
 }
 
