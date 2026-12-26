@@ -156,7 +156,7 @@ void initrc_read(vfile_t *file){
                 src_file[j++] = ptr[i++];
             }
             
-            exec(src_file, 0, 0);
+            exec(src_file, 0, 0, 0);
         }
         else if(!strcmp(statement, "SYSINIT")){
             mlog("INITRC", "Finishing Initialization\n", MLOG_PRINT);

@@ -349,10 +349,22 @@ void fork(cpu_registers_t *oldregs){
     processes[retpid].file_descriptors = child_fds;
     processes[retpid].max_descriptors = child_max_fds;
     processes[retpid].esp0 = (void *)child_esp0;
+    
+    if(processes[current_pid].cwd){
+        void *new_cwd = kmalloc((strlen(processes[current_pid].cwd) + PAGE_SIZE_BYTES)/PAGE_SIZE_BYTES);
+        if(new_cwd){
+            strcpy(processes[current_pid].cwd, new_cwd);
+            processes[retpid].cwd = new_cwd;
+        }
+        else{
+            processes[retpid].cwd = 0;
+        }
+    }
+    
     asm volatile("pushl %0\n\tpopfl" :: "r"(eflags) : "memory", "cc");
-
+    
     oldregs->eax = retpid;
-
+    
     return;
 }
 
@@ -485,8 +497,17 @@ static void abort_new_pd(uint32_t new_pd, uint32_t old_pd, uint32_t old_cr3){
     pm_free(new_pd);
 }
 
-int exec(char *filename, char **argv, uint32_t argc){
+int exec(char *filename, char **argv, uint32_t argc, uint8_t free_path){
     if(!filename){
+        return -1;
+    }
+
+    vfile_t *program = fopen(filename);
+    if(free_path){
+        kfree(filename);
+        filename = 0;
+    }
+    if(!program){
         return -1;
     }
     
@@ -501,15 +522,18 @@ int exec(char *filename, char **argv, uint32_t argc){
     if(argv && argc > 0){
         uint32_t max_arg_bytes = (stack_top - stack_base) / 2;
         if(argc > (max_arg_bytes / sizeof(uint32_t)) - 2){
+            fclose(program);
             return -1;
         }
 
         for(uint32_t i = 0; i < argc; i++){
             if(!argv[i]){
+                fclose(program);
                 return -1;
             }
             uint32_t len = strlen(argv[i]) + 1;
             if(len > max_arg_bytes || total_str_bytes > max_arg_bytes - len){
+                fclose(program);
                 return -1;
             }
             total_str_bytes += len;
@@ -517,12 +541,14 @@ int exec(char *filename, char **argv, uint32_t argc){
 
         ptr_bytes = (argc + 2) * sizeof(uint32_t);
         if(ptr_bytes > max_arg_bytes - total_str_bytes){
+            fclose(program);
             return -1;
         }
 
         uint32_t argv_pages = (total_str_bytes + PAGE_SIZE_BYTES - 1) / PAGE_SIZE_BYTES;
         argv_buf = kmalloc(argv_pages);
         if(!argv_buf){
+            fclose(program);
             return -1;
         }
 
@@ -532,14 +558,6 @@ int exec(char *filename, char **argv, uint32_t argc){
             memcpy(argv[i], dst, len);
             dst += len;
         }
-    }
-    
-    vfile_t *program = fopen(filename);
-    if(!program){
-        if(argv_buf){
-            kfree(argv_buf);
-        }
-        return -1;
     }
     
     uint32_t old_pd = (uint32_t)processes[current_pid].page_dir;
@@ -735,6 +753,8 @@ void kill(uint32_t pid, uint32_t exit_code){
     processes[pid].flags.exited = 1;
     processes[pid].exit_value = exit_code;
     
+    if(processes[pid].cwd) kfree(processes[pid].cwd);
+    processes[pid].cwd = 0;
     
     vfile_t **files = processes[pid].file_descriptors;
     

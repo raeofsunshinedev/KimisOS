@@ -154,6 +154,16 @@ void *_isr_handler(cpu_registers_t *regs){
     for(;;);
 }
 
+//validates path before sending it to resolve_relpath
+static char *resolve_user_path(uint32_t user_path){
+    if(user_path < 0x400000 || user_path > 0xc0000000 || !get_paddr((void *)user_path)){
+        return 0;
+    }
+    volatile process_t *cproc = get_process(get_current_pid());
+    char *cwd = cproc->cwd ? cproc->cwd : "/";
+    return resolve_relpath((char *)user_path, cwd);
+}
+
 /*
  * Validates that a userspace argv array and each of its string pointers lie
  * within mapped user virtual memory. Returns 1 if valid (or argc == 0), else 0.
@@ -193,12 +203,14 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             regs = schedule(0);
             break;
         case KOS_INT_OPEN:
-            if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
+            char *open_path = resolve_user_path(regs->ebx);
+            if(!open_path){
                 regs->eax = -1;
                 break;
             }
             
-            vfile_t *destfile = fopen((char *)regs->ebx);
+            vfile_t *destfile = fopen(open_path);
+            kfree(open_path);
             if(!destfile){
                 regs->eax = -1;
                 break;
@@ -247,18 +259,22 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             regs->eax = fwrite(destfile, (void *)regs->ecx, regs->edx, regs->esi);
             break;
         case KOS_INT_CREATE:
-            if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
+            char *create_path = resolve_user_path(regs->ebx);
+            if(!create_path){
                 regs->eax = -1;
                 break;
             }
-            fcreate((void *)regs->ebx, regs->ecx);
+            fcreate(create_path, regs->ecx);
+            kfree(create_path);
             break;
         case KOS_INT_REMOVE:
-            if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
+            char *remove_path = resolve_user_path(regs->ebx);
+            if(!remove_path){
                 regs->eax = -1;
                 break;
             }
-            fdelete(0, (void*)regs->ebx);
+            fdelete(0, remove_path);
+            kfree(remove_path);
             break;
         case KOS_INT_READDIR:
             if(regs->ecx < 0x400000 || regs->ecx > 0xc0000000 || !get_paddr((void*)regs->ecx)){
@@ -297,21 +313,53 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             regs->eax = fstat(destfile, (void*)regs->ecx);
             break;
         case KOS_INT_CHDIR:
+            cproc = get_process(get_current_pid());
             
+            char *new_cwd = resolve_user_path(regs->ebx);
+            
+            
+            if(!new_cwd){
+                regs->eax = -1;
+                break;
+            }
+            
+            vfile_t *newpath = fopen(new_cwd);
+            
+            if(!newpath){
+                regs->eax = -1;
+                kfree(new_cwd);
+                break;
+            }
+            if(!(newpath->flags & (FS_FILE_IS_DIR | FS_FILE_MOUNT))){
+                regs->eax = -1;
+                kfree(new_cwd);
+                fclose(newpath);
+                break;
+            }
+            
+            fclose(newpath);
+            
+            if(cproc->cwd){
+                kfree(cproc->cwd);
+            }
+            
+            cproc->cwd = new_cwd;
+            regs->eax = 0;
             break;
         case KOS_INT_FORK:
             fork(regs);
             break;
         case KOS_INT_EXEC:
-            if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
-                regs->eax = -1;
-                break;
-            }
             if(!validate_user_argv(regs->ecx, regs->edx)){
                 regs->eax = -1;
                 break;
             }
-            regs->eax = exec((void*)regs->ebx, (char **)regs->ecx, regs->edx);
+            char *exec_path = resolve_user_path(regs->ebx);
+            if(!exec_path){
+                regs->eax = -1;
+                break;
+            }
+            regs->eax = exec(exec_path, (char **)regs->ecx, regs->edx, 1);
             break;
         case KOS_INT_KILL:
             tproc = get_process(regs->ebx);
