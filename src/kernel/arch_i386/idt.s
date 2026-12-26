@@ -395,36 +395,31 @@ load_tss:
 ;stack address
 ;eip
 jump_usermode:
-    push ebp
-    mov ebp, esp
+    cli
+    mov edx, [esp + 8]
+    mov eax, [esp + 4]
     
-    mov ax, UMODE_DATA
-    mov ds, ax
-    mov es, ax
-    mov fs, ax
-    mov gs, ax
-    
-    mov edx, [ebp + 12]
-    mov eax, [ebp + 8]
-    mov ebx, esp
-    mov esp, eax
     push dword UMODE_DATA
     push eax
-    pushf
+    pushfd
+    or dword [esp], 0x200
     push dword UMODE_CODE
     push edx
-    mov ebp, eax
     
-    xor eax,eax
+    mov bx, UMODE_DATA
+    mov ds, bx
+    mov es, bx
+    mov fs, bx
+    mov gs, bx
+
+    mov ebp, eax
+    xor eax, eax
     xor ecx, ecx
     xor edx, edx
     xor ebx, ebx
     xor esi, esi
     xor edi, edi
-    ; jmp $
-    sti
     iret
-
 section .data
 align 4
 gdt_desc:
