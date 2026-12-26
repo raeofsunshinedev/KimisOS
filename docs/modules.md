@@ -227,12 +227,14 @@ Modules should use these fields consistently with their names when possible, but
 
 ```c
 typedef struct fileops {
-    struct virtual_file *(*create)(...);
-    int (*delete)(...);
-    int (*write)(...);
-    int (*read)(...);
-    void (*close)(...);
-    struct virtual_file *(*rfopen)(...);
+    struct virtual_file *(*create)(struct virtual_file *parent, char *path, FS_FILE_FLAGS flags);
+    int (*delete)(struct virtual_file *parent, char *path);
+    int (*write)(struct virtual_file *file_entry, void *data, uint64_t offset, uint64_t count);
+    int (*read)(struct virtual_file *file_entry, void *data, uint64_t offset, uint64_t count);
+    void (*close)(struct virtual_file *file);
+    struct virtual_file *(*rfopen)(char *name, struct virtual_file *parent);
+    int (*readdir)(struct virtual_file *file, dirent_t *buffer, uint32_t offset, uint32_t count);
+    int (*stat)(struct virtual_file *file, dirent_t *out);
 } fileops_t;
 ```
 

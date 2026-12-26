@@ -27,7 +27,7 @@ The RAMFS itself by default includes the following directories (but others can b
 
 All files are expected to be represented as `vfile_t`. A definition of `vfile_t` is provided in the module header. Because of this expectation, and the lack of core kernel functionality. Filesystem modules are responsible for translating their native inode or file representation into `vfile_t`.
 
-When a function is called, the VFS will delegate functionality to the file operations stored in `vfile.fileops`. If a file operation is not supported, it is expected to be represented by `0`.
+When a function is called, the VFS will delegate functionality to the file operations stored in `vfile.fileops`. If a file operation is not supported, it is expected to be represented by `0`, although a fully-implemented filesystem should support ALL file operations within `vfile.fileops`.
 
 There are only a few expectations about the implementation of the translation between native file representation and `vfile_t`:
 
@@ -38,5 +38,5 @@ There are only a few expectations about the implementation of the translation be
 - A module may not unmount, nor delete a file if file.refcount is > 0; Doing so is considered a bug, and may lead to oprhaned file pointers.
 - modules should increment file.refcount upon opening, and decrement upon closing.
 - `fread()` and `fwrite()` should always return the size read, in bytes.
-- calling `fwrite()` on a directory should always fail.
-- Reading a directory returns a packed array of vfile_t structures. Partial entries must never be returned. If the requested size would end in the middle of an entry, the returned byte count shall be rounded down to the nearest multiple of sizeof(vfile_t).
+- calling `fwrite()` or `fread()` on a directory should fail. Directory reads should use `readdir()` instead.
+- `readdir()` takes in an offset relative to the start of the file, in directory entries, and a count, in entries.
