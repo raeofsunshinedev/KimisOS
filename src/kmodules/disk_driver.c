@@ -488,8 +488,8 @@ static int ata_build_prdt(PRD_T *prdt, const void *ptr, uint32_t pages){
 }
 
 int ata_write(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
-    if (!file || !ptr || count == 0 || file->id >= 32) return -1;
-    if (count > (0xffffffffULL - (PAGE_SIZE_BYTES - 1ULL))) return -1;
+    if (!file || !ptr || count == 0 || file->id >= 32) return 0;
+    if (count > (0xffffffffULL - (PAGE_SIZE_BYTES - 1ULL))) return 0;
     drive_t drive = drives[file->id];
     uint16_t io_base = drive.BARs[0] &0xfffe;
     uint16_t ctrl_base = drive.BARs[1] &0xfffe;
@@ -509,7 +509,7 @@ int ata_write(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
     // api(MODULE_API_PRINT, MODULE_NAME, "pages: %x, scount: %x\n", pages, sector_count);
     if (!prdt || !prdt_paddr || sector_count == 0 || ata_build_prdt(prdt, ptr, pages) < 0){
         primary_ata_locked = 0;
-        return -1;
+        return 0;
     }
     outb(ctrl_base, 0x00);
     outb(bm_base + 2, 0x06);
@@ -572,14 +572,14 @@ int ata_write(vfile_t *file, void *ptr, uint64_t offset, uint64_t count){
         // }
     asm("int $32\n");
     
-    return 0;
+    return count;
 }
 
 uint32_t int_tsc = 0;
 
 int ata_read(vfile_t *file, uint8_t *ptr, uint64_t offset, uint64_t count) {
-    if (!file || !ptr || count == 0 || file->id >= 32) return -1;
-    if (count > (0xffffffffULL - (PAGE_SIZE_BYTES - 1ULL))) return -1;
+    if (!file || !ptr || count == 0 || file->id >= 32) return 0;
+    if (count > (0xffffffffULL - (PAGE_SIZE_BYTES - 1ULL))) return 0;
     
     uint32_t start_tsc = __rdtsc();
     
@@ -601,7 +601,7 @@ int ata_read(vfile_t *file, uint8_t *ptr, uint64_t offset, uint64_t count) {
     // api(MODULE_API_PRINT, MODULE_NAME, "pages: %x, scount: %x\n", pages, sector_count);
     if (!prdt || !prdt_paddr || sector_count == 0 || ata_build_prdt(prdt, ptr, pages) < 0){
         primary_ata_locked = 0;
-        return -1;
+        return 0;
     }
     outb(ctrl_base, 0x00);
     outb(bm_base + 2, 0x06);
@@ -667,7 +667,7 @@ int ata_read(vfile_t *file, uint8_t *ptr, uint64_t offset, uint64_t count) {
     
     // api(MODULE_API_PRINT, MODULE_NAME, "%x, %x, %x, %x\n", start_tsc, mid_tsc, int_tsc, end_tsc);
     
-    return 0;
+    return count;
 }
 uint32_t int_count = 0;
 cpu_registers_t *int_handler(cpu_registers_t * regs){

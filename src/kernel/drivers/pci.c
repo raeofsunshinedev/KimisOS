@@ -21,7 +21,7 @@ char *classes[][20] = {
 };
 
 uint16_t pci_read_config(uint32_t bus, uint32_t slot, uint32_t func, uint8_t offset){
-    uint32_t address = (uint32_t)((bus << 16) | (slot << 11) | (func << 8) | (offset & 0xfc) | ((uint32_t)0x80000000));
+    uint32_t address = (uint32_t)(((bus & 0xff) << 16) | ((slot & 0x1f) << 11) | ((func & 7) << 8) | (offset & 0xfc) | ((uint32_t)0x80000000));
     outl(0xcf8, address);
     uint16_t tmp = (uint16_t)((inl(0xcfc) >> ((offset & 2) * 8)) & 0xffff);
     return tmp;
@@ -34,17 +34,17 @@ uint16_t pci_write_config(uint32_t bus, uint32_t slot, uint32_t func, uint8_t of
 }
 
 
-void pci_read_file(vfile_t *file, uint32_t *buffer, uint64_t offset, uint64_t count){
+int pci_read_file(vfile_t *file, uint32_t *buffer, uint64_t offset, uint64_t count){
     uint8_t bus = file->id >> 16;
     uint8_t func = file->id>> 8 & 0xff;
     uint8_t slot = file->id & 0xff;
     for(uint32_t i = 0; i < (count)/sizeof(uint32_t); i++){
         buffer[i] = pci_read_config(bus, slot, func, offset + i*4) | (pci_read_config(bus, slot, func, (uint8_t)offset + i*4 + 2) << 16);
     }
-    return;
+    return count;
 }
-void pci_write_file(vfile_t *file, uint32_t *buffer, uint64_t offset, uint64_t count){
-    return;
+int pci_write_file(vfile_t *file, uint32_t *buffer, uint64_t offset, uint64_t count){
+    return count;
 }
 
 fileops_t pci_fileops = {
@@ -100,7 +100,7 @@ void pci_make_file(uint32_t class, uint8_t bus, uint8_t slot, uint8_t func){
 }
 
 void pci_read_funcs(uint8_t bus, uint8_t slot){
-    for(uint16_t i = 1; i < 256; i++){
+    for(uint16_t i = 1; i < 8; i++){
         //read each function of device
         uint32_t vendor = pci_read_config(bus, slot, i, 0);
         if(vendor != 0xffff){

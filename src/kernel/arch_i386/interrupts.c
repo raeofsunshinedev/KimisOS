@@ -165,13 +165,13 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             break;
         case KOS_INT_OPEN:
             if(regs->ebx < 0x400000 || regs->ebx > 0xc0000000 || !get_paddr((void*)regs->ebx)){
-                regs->eax = 0;
+                regs->eax = -1;
                 break;
             }
             
             vfile_t *destfile = fopen((char *)regs->ebx);
             if(!destfile){
-                regs->eax = 0;
+                regs->eax = -1;
                 break;
             }
             
@@ -265,7 +265,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
                 regs->eax = 0;
                 break;
             }
-            regs->eax = fstat(destfile, (void*)regs->eax);
+            regs->eax = fstat(destfile, (void*)regs->ecx);
             break;
         case KOS_INT_FORK:
             fork(regs);
