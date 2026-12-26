@@ -23,7 +23,7 @@ char *classes[][20] = {
 uint16_t pci_read_config(uint32_t bus, uint32_t slot, uint32_t func, uint8_t offset){
     uint32_t address = (uint32_t)(((bus & 0xff) << 16) | ((slot & 0x1f) << 11) | ((func & 7) << 8) | (offset & 0xfc) | ((uint32_t)0x80000000));
     outl(0xcf8, address);
-    uint16_t tmp = (uint16_t)((inl(0xcfc) >> ((offset & 3) * 8)) & 0xffff);
+    uint16_t tmp = (uint16_t)((inl(0xcfc) >> ((offset & 2) * 8)) & 0xffff);
     return tmp;
 }
 uint16_t pci_write_config(uint32_t bus, uint32_t slot, uint32_t func, uint8_t offset, uint16_t word){

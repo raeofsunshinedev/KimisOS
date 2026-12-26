@@ -18,7 +18,7 @@ spinlock_t proc_lock;
 
 volatile process_t *get_process(uint32_t pid){
     
-    if(pid > PROCESS_COUNT){
+    if(pid >= PROCESS_COUNT){
         return 0;
     }
     

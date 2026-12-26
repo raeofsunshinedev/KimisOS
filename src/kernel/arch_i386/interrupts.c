@@ -229,7 +229,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             }
             volatile process_t *cproc = get_process(get_current_pid());
             
-            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors){
+            if(regs->ebx >= cproc->max_descriptors || !cproc->file_descriptors){
                 regs->eax = 0;
                 break;
             }
@@ -247,7 +247,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             }
             cproc = get_process(get_current_pid());
             
-            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors){
+            if(regs->ebx >= cproc->max_descriptors || !cproc->file_descriptors){
                 regs->eax = 0;
                 break;
             }
@@ -283,7 +283,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             }
             cproc = get_process(get_current_pid());
             
-            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors){
+            if(regs->ebx >= cproc->max_descriptors || !cproc->file_descriptors){
                 regs->eax = 0;
                 break;
             }
@@ -301,7 +301,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             }
             cproc = get_process(get_current_pid());
             
-            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors){
+            if(regs->ebx >= cproc->max_descriptors || !cproc->file_descriptors){
                 regs->eax = 0;
                 break;
             }
@@ -398,7 +398,7 @@ cpu_registers_t *syscall(cpu_registers_t *regs){
             break;
         case KOS_INT_MODLOAD:
             cproc = get_process(get_current_pid());
-            if(regs->ebx > cproc->max_descriptors || !cproc->file_descriptors){
+            if(regs->ebx >= cproc->max_descriptors || !cproc->file_descriptors){
                 regs->eax = -1;
                 break;
             }
