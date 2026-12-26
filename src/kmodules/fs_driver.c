@@ -1094,7 +1094,52 @@ static fat_dirent_t *fat32_read_dir_chain(uint32_t start_cluster, uint32_t mount
 }
 
 /*
- * Populates out with metadata for an open FAT32 file or directory.
+ * Counts active entries in a FAT32 directory cluster chain, matching
+ * fat32_readdir() filtering: skips deleted (0xE5), LFN, volume ID, "." and
+ * ".." entries. Returns the active entry count, or 0 on error/empty chain.
+ */
+static uint32_t fat32_count_dir_entries(uint32_t start_cluster, uint32_t mount_index){
+    if(mount_index >= MAX_MOUNT_COUNT || !fat32_mounts[mount_index].bpb){
+        return 0;
+    }
+    uint32_t cluster_count = 0;
+    fat_dirent_t *dir_data = fat32_read_dir_chain(start_cluster, mount_index, &cluster_count);
+    if(!dir_data){
+        return 0;
+    }
+
+    fat_mount_t *mount = &fat32_mounts[mount_index];
+    uint32_t cluster_size_bytes = mount->bpb->bytes_per_sector * mount->bpb->sectors_per_cluster;
+    uint32_t entry_count = (cluster_count * cluster_size_bytes) / sizeof(fat_dirent_t);
+    uint32_t active = 0;
+
+    for(uint32_t i = 0; i < entry_count; i++){
+        if(dir_data[i].name[0] == 0){
+            break;
+        }
+        if((uint8_t)dir_data[i].name[0] == 0xe5 ||
+           dir_data[i].flags == FAT32_LONG_FILE_NAME ||
+           dir_data[i].flags == FAT32_VOLUME_ID){
+            continue;
+        }
+
+        char entry_name[256] = {0};
+        fat32_copy_short_filename(i, entry_name, dir_data);
+        if(!strcmp(entry_name, ".") || !strcmp(entry_name, "..")){
+            continue;
+        }
+
+        active++;
+    }
+
+    free(api, dir_data);
+    return active;
+}
+
+/*
+ * Populates out with metadata for an open FAT32 file or directory. For
+ * directories, out->size is the count of active entries (excluding ".", "..",
+ * deleted, LFN, and volume ID entries); for regular files, it is byte size.
  * Returns 0 on success, -1 on error.
  */
 int fat32_stat(vfile_t *file, dirent_t *out){
@@ -1113,13 +1158,30 @@ int fat32_stat(vfile_t *file, dirent_t *out){
     }
     out->name[len] = 0;
 
-    out->size = open_file->size_bytes;
     if(open_file->dirent_cluster == 0){
         out->flags = FS_FILE_IS_DIR | FS_FILE_MOUNT;
     }
     else{
         out->flags = translate_fat32_flags_to_vfile(open_file->file_flags);
     }
+
+    uint8_t is_dir = (open_file->dirent_cluster == 0) ||
+                     (file->flags & (FS_FILE_IS_DIR | FS_FILE_MOUNT)) ||
+                     (open_file->file_flags & FAT32_DIRECTORY);
+    if(is_dir){
+        if(open_file->mount_index < MAX_MOUNT_COUNT && fat32_mounts[open_file->mount_index].bpb){
+            fat_mount_t *mount = &fat32_mounts[open_file->mount_index];
+            uint32_t start_cluster = open_file->first_cluster ? open_file->first_cluster : mount->bpb->root_dir_cluster;
+            out->size = fat32_count_dir_entries(start_cluster, open_file->mount_index);
+        }
+        else{
+            out->size = 0;
+        }
+    }
+    else{
+        out->size = open_file->size_bytes;
+    }
+
     out->permissions = file->permissions;
     out->owner_uid = file->owner_uid;
     out->owner_gid = file->owner_gid;
@@ -1128,7 +1190,8 @@ int fat32_stat(vfile_t *file, dirent_t *out){
 
 /*
  * Reads up to count directory entries from a FAT32 directory starting at valid
- * entry index offset. Decodes both LFN and 8.3 short entries.
+ * entry index offset. Decodes both LFN and 8.3 short entries, skips "." and
+ * "..", and sets size to active entry count for child directories.
  * Returns the number of entries written to buffer, or -1 on error.
  */
 int fat32_readdir(vfile_t *file, dirent_t *buffer, uint32_t offset, uint32_t count){
@@ -1187,6 +1250,9 @@ int fat32_readdir(vfile_t *file, dirent_t *buffer, uint32_t offset, uint32_t cou
         if(dir_data[i].flags == FAT32_VOLUME_ID){
             continue;
         }
+        if(!strcmp(entry_name, ".") || !strcmp(entry_name, "..")){
+            continue;
+        }
 
         if(seen < offset){
             seen++;
@@ -1202,7 +1268,15 @@ int fat32_readdir(vfile_t *file, dirent_t *buffer, uint32_t offset, uint32_t cou
         }
         memcpy(entry_name, dst->name, len);
         dst->name[len] = 0;
-        dst->size = dir_data[i].size;
+        if(dir_data[i].flags & FAT32_DIRECTORY){
+            uint32_t child_cluster = ((uint32_t)dir_data[i].cluster_high << 16) | dir_data[i].cluster_low;
+            dst->size = (child_cluster >= 2 && child_cluster < FAT32_EOC_MIN)
+                ? fat32_count_dir_entries(child_cluster, mount_index)
+                : 0;
+        }
+        else{
+            dst->size = dir_data[i].size;
+        }
         dst->flags = translate_fat32_flags_to_vfile(dir_data[i].flags);
         dst->permissions = 0;
         dst->owner_uid = 0;

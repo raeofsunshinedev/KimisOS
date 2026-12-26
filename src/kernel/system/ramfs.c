@@ -211,8 +211,9 @@ int ramfs_translate_dir(vfile_t *file, void *buffer, uint64_t offset, uint64_t c
 }
 
 /*
- * Populates out with metadata from a RAMFS vfile_t.
- * Returns 0 on success, -1 on invalid arguments.
+ * Populates out with metadata from a RAMFS vfile_t. For directories, out->size
+ * is the count of active (non-NULL) child entries; for regular files, it is
+ * the byte size. Returns 0 on success, -1 on invalid arguments.
  */
 int ramfs_stat(vfile_t *file, dirent_t *out){
     if(!file || !out){
@@ -225,7 +226,24 @@ int ramfs_stat(vfile_t *file, dirent_t *out){
     }
     memcpy(file->name, out->name, name_len);
     out->name[name_len] = 0;
-    out->size = file->size;
+
+    if((file->flags & FS_FILE_IS_DIR) && !(file->flags & FS_FILE_MOUNT)){
+        uint32_t active_entries = 0;
+        if(file->private){
+            vfile_t **dirents = (vfile_t **)file->private;
+            uint32_t slot_count = file->size / sizeof(vfile_t *);
+            for(uint32_t i = 0; i < slot_count; i++){
+                if(dirents[i]){
+                    active_entries++;
+                }
+            }
+        }
+        out->size = active_entries;
+    }
+    else{
+        out->size = file->size;
+    }
+
     out->flags = file->flags;
     out->permissions = file->permissions;
     out->owner_uid = file->owner_uid;
@@ -257,7 +275,7 @@ int ramfs_readdir(vfile_t *file, dirent_t *buffer, uint32_t offset, uint32_t cou
             continue;
         }
         seen++;
-        ramfs_stat(dirents[i], &buffer[written]);
+        fstat(dirents[i], &buffer[written]);
         written++;
     }
     return (int)written;
