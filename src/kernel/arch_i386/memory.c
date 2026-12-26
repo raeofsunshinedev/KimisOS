@@ -299,6 +299,7 @@ uint32_t pm_alloc_64kaligned(){
     // asm("sti");
 }
 void pm_free(uint32_t address){
+    if(!address) return;
     uint32_t lock_flags = spinlock_acquire(&pm_lock);
     pm_map[address >> 15] &= ~(1 << ((address>>12) & 7));
     if((address >> 15) < pm_first_free){
