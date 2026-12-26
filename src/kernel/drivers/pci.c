@@ -23,27 +23,52 @@ char *classes[][20] = {
 uint16_t pci_read_config(uint32_t bus, uint32_t slot, uint32_t func, uint8_t offset){
     uint32_t address = (uint32_t)(((bus & 0xff) << 16) | ((slot & 0x1f) << 11) | ((func & 7) << 8) | (offset & 0xfc) | ((uint32_t)0x80000000));
     outl(0xcf8, address);
-    uint16_t tmp = (uint16_t)((inl(0xcfc) >> ((offset & 2) * 8)) & 0xffff);
+    uint16_t tmp = (uint16_t)((inl(0xcfc) >> ((offset & 3) * 8)) & 0xffff);
     return tmp;
 }
 uint16_t pci_write_config(uint32_t bus, uint32_t slot, uint32_t func, uint8_t offset, uint16_t word){
-    uint32_t address = (uint32_t)((bus << 16) | (slot << 11) | (func << 8) | (offset & 0xfc) | ((uint32_t)0x80000000));
+    uint32_t address = (uint32_t)(((bus & 0xff) << 16) | ((slot & 0x1f) << 11) | ((func & 7) << 8) | (offset & 0xfc) | ((uint32_t)0x80000000));
     outl(0xcf8, address);
-    outl(0xcfc, word);
+    outw(0xcfc + (offset & 0x2), word);
     return 0;
 }
-
 
 int pci_read_file(vfile_t *file, uint32_t *buffer, uint64_t offset, uint64_t count){
     uint8_t bus = file->id >> 16;
     uint8_t func = file->id>> 8 & 0xff;
     uint8_t slot = file->id & 0xff;
+    
+    if(!file || !buffer){
+        return 0;
+    }
+    
+    if(offset + count > 0xff){
+        count = 0xff - offset;
+    }
+    
     for(uint32_t i = 0; i < (count)/sizeof(uint32_t); i++){
-        buffer[i] = pci_read_config(bus, slot, func, offset + i*4) | (pci_read_config(bus, slot, func, (uint8_t)offset + i*4 + 2) << 16);
+        buffer[i] = (uint32_t)pci_read_config(bus, slot, func, offset + i*4) | (pci_read_config(bus, slot, func, (uint8_t)offset + i*4 + 2) << 16);
     }
     return count;
 }
 int pci_write_file(vfile_t *file, uint32_t *buffer, uint64_t offset, uint64_t count){
+    uint8_t bus = file->id >> 16;
+    uint8_t func = file->id>> 8 & 0xff;
+    uint8_t slot = file->id & 0xff;
+    
+    if(!file || !buffer){
+        return 0;
+    }
+    
+    if(offset + count > 0xff){
+        count = 0xff - offset;
+    }
+    
+    for(uint32_t i = 0; i < (count)/sizeof(uint32_t); i++){
+        // buffer[i] = (uint32_t)pci_read_config(bus, slot, func, offset + i*4) | (pci_read_config(bus, slot, func, (uint8_t)offset + i*4 + 2) << 16);
+        pci_write_config(bus, slot, func, offset + i * 4, buffer[i] & 0xffff);
+        pci_write_config(bus, slot, func, offset + i * 4 + 2, buffer[i] >> 16);
+    }
     return count;
 }
 
@@ -56,7 +81,7 @@ fileops_t pci_fileops = {
 
 void pci_make_file(uint32_t class, uint8_t bus, uint8_t slot, uint8_t func){
     char str[256] = "/dev/pci/\0";
-    char *dev = classes[class >> 8][class & 0xf];
+    char *dev = classes[(class >> 8) & 0xff][class & 0xff];
     switch(class >> 8){
         case 0x1://PCI class 0x1 is disks
         // printf("!!STR: %s, LEN: %d!!", str, strlen(str));
@@ -96,6 +121,7 @@ void pci_make_file(uint32_t class, uint8_t bus, uint8_t slot, uint8_t func){
         // printf("ASSERT file == null: %d\n", file == 0);
         file->fileops = &pci_fileops;
     // }
+    file->size = 0xff;
     file->id = (uint32_t)slot | ((uint32_t)func << 8) | ((uint32_t)bus << 16);
 }
 
