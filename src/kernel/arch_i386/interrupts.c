@@ -122,7 +122,7 @@ cpu_registers_t *_irq_handler(cpu_registers_t *regs){
     return regs;
 }
 
-char *isr_error_strings[] = {"DE", "DB", "NMI", "BP", "OF", "BR", "UD", "NM", "DF", "CSO", "TS", "NP", "SS", "GP", "PF", "", "MF", "AC", "MC", "XM", "VE", "CP", ""};
+char *isr_error_strings[] = {"DE", "DB", "NMI", "BP", "OF", "BR", "UD", "NM", "DF", "CSO", "TS", "NP", "SS", "GP", "PF", "", "MF", "AC", "MC", "XM", "VE", "CP", "", "", "", "", "", "", "HV", "VC", "SX", ""};
 
 void *_isr_handler(cpu_registers_t *regs){
     printf("ISR: #%s On pid: %d\n", isr_error_strings[regs->int_no], get_current_pid());
